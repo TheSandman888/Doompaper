@@ -52,4 +52,15 @@
     <string name="widget_service_notif_title">Doompaper Live Widget active</string>
     <string name="widget_service_notif_body">Streaming autonomous gameplay to your home screen widget</string>
     <string name="widget_service_action_pause">Pause Widget</string>
+    <string name="cover_screen_activity_label">Doompaper Cover</string>
+    <string name="cover_screen_button">Front / Cover Screen</string>
+    <string name="cover_screen_dialog_title">Foldable Front Screen Deploy</string>
+    <string name="cover_screen_dialog_subtitle">Galaxy Z Flip Flex Window, Motorola Razr External Display &amp; dual displays</string>
+    <string name="cover_screen_launch_external">Launch on Front Display</string>
+    <string name="cover_screen_preview_mode">Open Full-Bleed Cover Mode</string>
+    <string name="cover_screen_apply_wallpaper">Set Cover &amp; Lock Wallpaper</string>
+    <string name="cover_screen_pin_widget">Add Flex Window / Cover Widget</string>
+    <string name="cover_screen_next_map">Next Map</string>
+    <string name="cover_screen_full_app">Full App</string>
+    <string name="cover_screen_launched_msg">Launched Doompaper on the external front display.</string>
 </resources>

@@ -171,11 +171,12 @@ class DoomEngineSimulator(
     private var focalPx = computeFocalPx(internalW, viewH)
 
     private var internalPixels = IntArray(internalW * internalH)
-    private var zBuffer = FloatArray(internalW)
+    private var zBuffer = FloatArray(internalW) { 8f }
     private var depthInternal = FloatArray(internalW * internalH)
     private val depthBuffer = FloatArray(GRID_W * GRID_H)
     private val asciiChars = CharArray(GRID_W * GRID_H)
     private val dynRgbScratch = FloatArray(3)
+    private val spriteDynScratch = FloatArray(3)
     private val weaponDynScratch = FloatArray(3)
     private val asciiBuilder = StringBuilder(GRID_H * (GRID_W + 1))
 
@@ -287,47 +288,59 @@ class DoomEngineSimulator(
      * home screen widgets stay fluid on high-DPI phones with zero letterboxing.
      */
     @Synchronized
-    fun setViewportSize(targetWidth: Int, targetHeight: Int, maxPixels: Int = 68_000) {
+    fun setViewportSize(
+        targetWidth: Int,
+        targetHeight: Int,
+        maxPixels: Int = 68_000,
+        exactSize: Boolean = false
+    ) {
         if (targetWidth <= 0 || targetHeight <= 0) return
-        val aspect = (targetWidth.toDouble() / targetHeight.toDouble()).coerceIn(0.40, 2.50)
-        val budget = maxPixels.coerceIn(22_000, 120_000)
+        val aspect = (targetWidth.toDouble() / targetHeight.toDouble()).coerceIn(0.35, 3.40)
 
-        var idealH = sqrt(budget / aspect)
-        var idealW = idealH * aspect
+        val newInternalW: Int
+        val newInternalH: Int
+        if (exactSize) {
+            newInternalW = ((targetWidth.coerceIn(144, 384) + 1) / 2) * 2
+            newInternalH = ((targetHeight.coerceIn(96, 384) + 1) / 2) * 2
+        } else {
+            val budget = maxPixels.coerceIn(22_000, 120_000)
+            var idealH = sqrt(budget / aspect)
+            var idealW = idealH * aspect
 
-        // Scale BOTH axes together when hitting min/max bounds so aspect ratio stays exact
-        val minW = 192.0
-        val minH = 120.0
-        val maxW = 384.0
-        val maxH = 420.0
+            // Scale BOTH axes together when hitting min/max bounds so aspect ratio stays exact
+            val minW = 192.0
+            val minH = 120.0
+            val maxW = 384.0
+            val maxH = 420.0
 
-        if (idealW < minW) {
-            val s = minW / idealW
-            idealW *= s
-            idealH *= s
-        }
-        if (idealH < minH) {
-            val s = minH / idealH
-            idealW *= s
-            idealH *= s
-        }
-        if (idealW > maxW) {
-            val s = maxW / idealW
-            idealW *= s
-            idealH *= s
-        }
-        if (idealH > maxH) {
-            val s = maxH / idealH
-            idealW *= s
-            idealH *= s
-        }
+            if (idealW < minW) {
+                val s = minW / idealW
+                idealW *= s
+                idealH *= s
+            }
+            if (idealH < minH) {
+                val s = minH / idealH
+                idealW *= s
+                idealH *= s
+            }
+            if (idealW > maxW) {
+                val s = maxW / idealW
+                idealW *= s
+                idealH *= s
+            }
+            if (idealH > maxH) {
+                val s = maxH / idealH
+                idealW *= s
+                idealH *= s
+            }
 
-        val newInternalW = ((idealW.roundToInt().coerceIn(160, 384) + 1) / 2) * 2
-        val newInternalH = ((idealH.roundToInt().coerceIn(112, 420) + 1) / 2) * 2
+            newInternalW = ((idealW.roundToInt().coerceIn(160, 384) + 1) / 2) * 2
+            newInternalH = ((idealH.roundToInt().coerceIn(112, 420) + 1) / 2) * 2
+        }
 
         // Always >= 26px so the classic DOOM status bar never drops below DoomStatusBar's minimum height
         val newHudH = if (aspect >= 1.0) {
-            (newInternalH * 0.165).roundToInt().coerceIn(26, 36)
+            (newInternalH * 0.17).roundToInt().coerceIn(26, 36)
         } else {
             (newInternalW * 0.16).roundToInt().coerceIn(26, 34)
         }
@@ -337,13 +350,13 @@ class DoomEngineSimulator(
         internalW = newInternalW
         internalH = newInternalH
         hudH = newHudH
-        viewH = (internalH - hudH).coerceAtLeast(80)
+        viewH = (internalH - hudH).coerceAtLeast(68)
         outputW = internalW
         outputH = internalH
         focalPx = computeFocalPx(internalW, viewH)
 
         internalPixels = IntArray(internalW * internalH)
-        zBuffer = FloatArray(internalW)
+        zBuffer = FloatArray(internalW) { 8f }
         depthInternal = FloatArray(internalW * internalH)
     }
 
@@ -357,6 +370,12 @@ class DoomEngineSimulator(
         val safeIdx = ((index % DoomMissionCatalog.missions.size) + DoomMissionCatalog.missions.size) %
             DoomMissionCatalog.missions.size
         loadMission(safeIdx, resetTotals = false)
+    }
+
+    @Synchronized
+    fun nextMission() {
+        val total = DoomMissionCatalog.missions.size.coerceAtLeast(1)
+        loadMission((currentMissionIdx + 1) % total, resetTotals = false)
     }
 
     private fun loadMission(index: Int, resetTotals: Boolean) {
@@ -564,6 +583,7 @@ class DoomEngineSimulator(
         return buildFrameMetadata()
     }
 
+    @Synchronized
     fun close() {
         runCatching { raycastPool?.shutdownNow() }
     }
@@ -1964,29 +1984,51 @@ class DoomEngineSimulator(
                 val xStart = s * colsPerStripe
                 val xEnd = min(internalW, xStart + colsPerStripe)
                 val stripeRgb = raycastDynRgb[s]
-                pool.execute {
-                    try {
-                        if (xStart < xEnd) {
-                            renderColumnRange(
-                                xStart = xStart,
-                                xEnd = xEnd,
-                                mission = mission,
-                                gzdoom = gzdoom,
-                                halfView = halfView,
-                                halfW = halfW,
-                                eyeZ = eyeZ,
-                                flashBoost = flashBoost,
-                                startCellX = startCellX,
-                                startCellY = startCellY,
-                                fogR = fogR,
-                                fogG = fogG,
-                                fogB = fogB,
-                                dynRgb = stripeRgb
-                            )
+                try {
+                    pool.execute {
+                        try {
+                            if (xStart < xEnd) {
+                                renderColumnRange(
+                                    xStart = xStart,
+                                    xEnd = xEnd,
+                                    mission = mission,
+                                    gzdoom = gzdoom,
+                                    halfView = halfView,
+                                    halfW = halfW,
+                                    eyeZ = eyeZ,
+                                    flashBoost = flashBoost,
+                                    startCellX = startCellX,
+                                    startCellY = startCellY,
+                                    fogR = fogR,
+                                    fogG = fogG,
+                                    fogB = fogB,
+                                    dynRgb = stripeRgb
+                                )
+                            }
+                        } finally {
+                            latch.countDown()
                         }
-                    } finally {
-                        latch.countDown()
                     }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    if (xStart < xEnd) {
+                        renderColumnRange(
+                            xStart = xStart,
+                            xEnd = xEnd,
+                            mission = mission,
+                            gzdoom = gzdoom,
+                            halfView = halfView,
+                            halfW = halfW,
+                            eyeZ = eyeZ,
+                            flashBoost = flashBoost,
+                            startCellX = startCellX,
+                            startCellY = startCellY,
+                            fogR = fogR,
+                            fogG = fogG,
+                            fogB = fogB,
+                            dynRgb = stripeRgb
+                        )
+                    }
+                    latch.countDown()
                 }
             }
             // Calling thread executes stripe 0 concurrently with worker threads
@@ -2698,22 +2740,21 @@ class DoomEngineSimulator(
 
     private fun shadeSpriteColor(
         rawTexel: Int,
-        wx: Double,
-        wy: Double,
+        dynR: Float,
+        dynG: Float,
+        dynB: Float,
         baseShade: Float,
         gzdoom: Boolean,
         isEmissive: Boolean
     ): Int {
         if (!gzdoom) return DoomTextures.applyColormap(rawTexel, baseShade)
         if (isEmissive) return rawTexel
-        val rgb = FloatArray(3)
-        dynamicLights.sampleAllAt(wx, wy, rgb)
         return DoomTextures.shadeGZDoom(
             argb = rawTexel,
             baseLight = baseShade,
-            dynR = rgb[0],
-            dynG = rgb[1],
-            dynB = rgb[2],
+            dynR = dynR,
+            dynG = dynG,
+            dynB = dynB,
             fogFactor = 0f,
             fogR = 0,
             fogG = 0,
@@ -2862,6 +2903,15 @@ class DoomEngineSimulator(
             )
         }
 
+        if (gzdoom) {
+            dynamicLights.sampleAllAt(mission.exit.x, mission.exit.y, spriteDynScratch)
+        } else {
+            spriteDynScratch[0] = 0f; spriteDynScratch[1] = 0f; spriteDynScratch[2] = 0f
+        }
+        val exitDynR = spriteDynScratch[0]
+        val exitDynG = spriteDynScratch[1]
+        val exitDynB = spriteDynScratch[2]
+
         for (x in leftX..rightX) {
             if (depthF >= zBuffer[x]) continue
             val u = (x - (screenX - w / 2)).toFloat() / max(1, w)
@@ -2881,8 +2931,9 @@ class DoomEngineSimulator(
                 }
                 internalPixels[idx] = shadeSpriteColor(
                     col,
-                    mission.exit.x,
-                    mission.exit.y,
+                    exitDynR,
+                    exitDynG,
+                    exitDynB,
                     shade,
                     gzdoom,
                     isEmissive = isSwitch
@@ -2923,6 +2974,14 @@ class DoomEngineSimulator(
                 val leftX = (screenX - w / 2).coerceAtLeast(0)
                 val rightX = (screenX + w / 2).coerceAtMost(internalW - 1)
                 if (topY > botY || leftX > rightX) continue
+                if (gzdoom) {
+                    dynamicLights.sampleAllAt(b.x, b.y, spriteDynScratch)
+                } else {
+                    spriteDynScratch[0] = 0f; spriteDynScratch[1] = 0f; spriteDynScratch[2] = 0f
+                }
+                val barrelDynR = spriteDynScratch[0]
+                val barrelDynG = spriteDynScratch[1]
+                val barrelDynB = spriteDynScratch[2]
                 for (x in leftX..rightX) {
                     if (depthF >= zBuffer[x]) continue
                     val u = (x - (screenX - w / 2)).toFloat() / max(1, w)
@@ -2935,8 +2994,9 @@ class DoomEngineSimulator(
                         if (texel != 0) {
                             internalPixels[idx] = shadeSpriteColor(
                                 texel,
-                                b.x,
-                                b.y,
+                                barrelDynR,
+                                barrelDynG,
+                                barrelDynB,
                                 shade,
                                 gzdoom,
                                 isEmissive = gzdoom && DoomSprites.isEmissiveTexel(texel)
@@ -3091,6 +3151,15 @@ class DoomEngineSimulator(
                 }
             }
 
+            if (gzdoom) {
+                dynamicLights.sampleAllAt(p.x, p.y, spriteDynScratch)
+            } else {
+                spriteDynScratch[0] = 0f; spriteDynScratch[1] = 0f; spriteDynScratch[2] = 0f
+            }
+            val pickupDynR = spriteDynScratch[0]
+            val pickupDynG = spriteDynScratch[1]
+            val pickupDynB = spriteDynScratch[2]
+
             for (x in leftX..rightX) {
                 if (depthF >= zBuffer[x]) continue
                 val u = (x - (screenX - w / 2)).toFloat() / max(1, w)
@@ -3103,7 +3172,7 @@ class DoomEngineSimulator(
                     if (texel != 0) {
                         val emissive = p.kind == PickupKind.SOUL_SPHERE ||
                             (gzdoom && (isSuperPowerup || p.kind == PickupKind.PLASMA_RIFLE) && DoomSprites.isEmissiveTexel(texel))
-                        internalPixels[idx] = shadeSpriteColor(texel, p.x, p.y, shade, gzdoom, isEmissive = emissive)
+                        internalPixels[idx] = shadeSpriteColor(texel, pickupDynR, pickupDynG, pickupDynB, shade, gzdoom, isEmissive = emissive)
                         depthInternal[idx] = depthStore
                     }
                 }

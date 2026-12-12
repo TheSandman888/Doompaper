@@ -146,8 +146,9 @@ object DoomStatusBar {
         val cx = internalW / 2
         val compactDigits = internalW < 236 || barH < 28
         val digitH = if (compactDigits) 9 else 11
-        val faceH = (barH - 4).coerceIn(20, 34)
-        val faceW = ((faceH * 24) / 26).coerceIn(18, 32)
+        val maxFaceW = (internalW / 5).coerceAtLeast(16)
+        val faceH = (barH - 4).coerceIn(18, 34)
+        val faceW = ((faceH * 24) / 26).coerceIn(16, maxFaceW.coerceAtMost(32))
         val faceY = startY + ((barH - faceH) / 2).coerceAtLeast(2)
         val labelY = (startY + barH - 6).coerceAtMost(internalH - 6)
         val numTopY = (startY + ((labelY - startY - digitH) / 2).coerceAtLeast(2)).coerceAtLeast(startY + 2)
@@ -155,14 +156,22 @@ object DoomStatusBar {
 
         val faceX: Int
         if (customBar != null) {
-            // Exact proportional DOOM 320px STBAR alignment, switching to compact digits on narrow viewports
-            val ammoRight = ((internalW * 44) / 320).coerceAtLeast(if (compactDigits) 18 else 24)
-            val healthRight = ((internalW * 97) / 320).coerceAtLeast(ammoRight + if (compactDigits) 24 else 32)
+            // Exact proportional DOOM 320px STBAR alignment, safe at all widths >= 120px
+            val ammoRight = ((internalW * 44) / 320).coerceIn(16, (internalW / 4).coerceAtLeast(16))
+            val healthMin = ammoRight + (if (compactDigits) 20 else 30)
+            val healthMax = (internalW / 2 - faceW / 2 - 2).coerceAtLeast(healthMin)
+            val healthRight = ((internalW * 97) / 320).coerceIn(healthMin, healthMax)
             val faceSlotLeft = (internalW * 143) / 320
             val faceSlotW = ((internalW * 34) / 320).coerceAtLeast(faceW)
-            faceX = (faceSlotLeft + (faceSlotW - faceW) / 2).coerceIn(healthRight + 2, internalW - faceW - 42)
-            val armorRight = ((internalW * 228) / 320).coerceIn(faceX + faceW + (if (compactDigits) 26 else 34), internalW - 18)
-            val keysX = ((internalW * 239) / 320).coerceIn(armorRight + 3, internalW - 12)
+            val faceMinX = healthRight + 2
+            val faceMaxX = (internalW - faceW - 28).coerceAtLeast(faceMinX).coerceAtMost((internalW - faceW).coerceAtLeast(0))
+            faceX = (faceSlotLeft + (faceSlotW - faceW) / 2).coerceIn(faceMinX.coerceAtMost(faceMaxX), faceMaxX)
+            val armorMin = faceX + faceW + (if (compactDigits) 18 else 28)
+            val armorMax = (internalW - 14).coerceAtLeast(armorMin).coerceAtMost(internalW - 2)
+            val armorRight = ((internalW * 228) / 320).coerceIn(armorMin.coerceAtMost(armorMax), armorMax)
+            val keysMin = (armorRight + 2).coerceAtMost((internalW - 10).coerceAtLeast(0))
+            val keysMax = (internalW - 10).coerceAtLeast(keysMin)
+            val keysX = ((internalW * 239) / 320).coerceIn(keysMin, keysMax)
 
             drawBigNumberRight(pixels, internalW, internalH, ammoRight, numTopY, ammo, false, compactDigits)
             drawBigNumberRight(pixels, internalW, internalH, healthRight, numTopY, health, true, compactDigits)
@@ -221,14 +230,16 @@ object DoomStatusBar {
             }
         } else {
             // Compact portrait/widget STBAR: AMMO | HEALTH% | DOOMGUY | ARMOR% | KEYS
-            // Guaranteed non-overlapping at all widths >= 160px
+            // Guaranteed non-overlapping and crash-safe at all widths >= 120px
             faceX = cx - faceW / 2
             val faceRight = faceX + faceW
-            val leftAvail = (faceX - 2).coerceAtLeast(56)
-            val ammoEnd = (leftAvail * 0.43f).toInt().coerceIn(26, leftAvail - 32)
+            val leftAvail = (faceX - 2).coerceAtLeast(44)
+            val ammoMax = (leftAvail - 24).coerceAtLeast(18)
+            val ammoMin = 24.coerceAtMost(ammoMax)
+            val ammoEnd = (leftAvail * 0.43f).toInt().coerceIn(ammoMin, ammoMax)
             val rightStart = faceRight + 2
             val keysW = 14
-            val armorEnd = (internalW - keysW - 2).coerceAtLeast(rightStart + 32)
+            val armorEnd = (internalW - keysW - 2).coerceAtLeast(rightStart + 22).coerceAtMost(internalW - 12)
 
             drawBevelDivider(pixels, internalW, internalH, startY, ammoEnd)
             drawBevelDivider(pixels, internalW, internalH, startY, faceX - 2)

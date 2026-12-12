@@ -13,15 +13,44 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
+        android:resizeableActivity="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <!-- Official Android 15+ opt-in for clamshell foldable cover displays (Galaxy Z Flip, Motorola Razr) -->
+        <property
+            android:name="android.window.PROPERTY_COMPAT_ALLOW_SMALL_COVER_SCREEN"
+            android:value="true" />
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density"
+            android:exported="true"
+            android:resizeableActivity="true">
+            <property
+                android:name="android.window.PROPERTY_COMPAT_ALLOW_SMALL_COVER_SCREEN"
+                android:value="true" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+
+        <!-- Full-bleed Front / Cover Screen player for Galaxy Z Flip Flex Window & Motorola Razr External Display -->
+        <activity
+            android:name=".CoverScreenActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density"
+            android:exported="true"
+            android:label="@string/cover_screen_activity_label"
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true">
+            <property
+                android:name="android.window.PROPERTY_COMPAT_ALLOW_SMALL_COVER_SCREEN"
+                android:value="true" />
+            <meta-data
+                android:name="com.samsung.android.sdk.cover.support"
+                android:value="true" />
         </activity>
 
         <service
@@ -58,6 +87,9 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/doom_live_widget_info" />
+            <meta-data
+                android:name="com.samsung.android.appwidget.provider"
+                android:resource="@xml/samsung_cover_widget_info" />
         </receiver>
     </application>
 </manifest>

@@ -8,13 +8,18 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
+import android.view.Display
 import android.view.SurfaceHolder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class DoomWallpaperService : WallpaperService() {
 
@@ -23,13 +28,15 @@ class DoomWallpaperService : WallpaperService() {
         const val KEY_SHOW_HUD = "show_hud_overlay"
         const val KEY_GZDOOM_MODE = "gzdoom_enhanced_mode"
         private const val WALLPAPER_MAX_PIXELS = 64_000
+        private const val WALLPAPER_COVER_PIXELS = 56_000
         private const val WALLPAPER_POWER_SAVE_PIXELS = 42_000
         private const val TARGET_FRAME_MS = 33L
         private const val POWER_SAVE_FRAME_MS = 66L
 
-        @Volatile
-        var isWallpaperEngineActive: Boolean = false
-            private set
+        private val activeEngineCount = AtomicInteger(0)
+
+        val isWallpaperEngineActive: Boolean
+            get() = activeEngineCount.get() > 0
     }
 
     override fun onCreateEngine(): Engine = DoomEngine()
@@ -64,6 +71,7 @@ class DoomWallpaperService : WallpaperService() {
         private val dstRect = RectF()
         private val glRenderer = DoomWallpaperGlRenderer()
         private var useGlPipeline = true
+        private var lastHandledWidgetMapSeq = DoomLiveWidgetController.currentMissionAdvanceSeq()
 
         private lateinit var inferenceEngine: ModelInferenceEngine
         private lateinit var doomSimulator: DoomEngineSimulator
@@ -90,6 +98,30 @@ class DoomWallpaperService : WallpaperService() {
         private var lastPowerCheckMs = 0L
         private var powerSaveActive = false
 
+        private fun isCoverDisplaySurface(w: Int, h: Int): Boolean {
+            val secondaryDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        displayContext?.display
+                    } else {
+                        null
+                    }
+                    disp != null && disp.displayId != Display.DEFAULT_DISPLAY
+                } catch (_: Throwable) {
+                    false
+                }
+            } else {
+                false
+            }
+            return secondaryDisplay || (minOf(w, h) <= 840 && maxOf(w, h) <= 1220)
+        }
+
+        private fun currentPixelBudget(w: Int, h: Int): Int = when {
+            powerSaveActive -> WALLPAPER_POWER_SAVE_PIXELS
+            isCoverDisplaySurface(w, h) -> WALLPAPER_COVER_PIXELS
+            else -> WALLPAPER_MAX_PIXELS
+        }
+
         private val drawRunner = object : Runnable {
             override fun run() {
                 if (!visible) return
@@ -99,8 +131,7 @@ class DoomWallpaperService : WallpaperService() {
                     val prev = powerSaveActive
                     powerSaveActive = powerManager?.isPowerSaveMode == true
                     if (prev != powerSaveActive && surfaceW > 0 && surfaceH > 0) {
-                        val budget = if (powerSaveActive) WALLPAPER_POWER_SAVE_PIXELS else WALLPAPER_MAX_PIXELS
-                        doomSimulator.setViewportSize(surfaceW, surfaceH, maxPixels = budget)
+                        doomSimulator.setViewportSize(surfaceW, surfaceH, maxPixels = currentPixelBudget(surfaceW, surfaceH))
                     }
                 }
                 val t0 = System.nanoTime()
@@ -126,7 +157,7 @@ class DoomWallpaperService : WallpaperService() {
             handler = Handler(renderThread.looper)
             inferenceEngine = ModelInferenceEngine(applicationContext)
             doomSimulator = DoomEngineSimulator(applicationContext, "doom1.wad")
-            isWallpaperEngineActive = true
+            activeEngineCount.incrementAndGet()
             DoomWidgetLiveService.sync(applicationContext)
         }
 
@@ -140,15 +171,24 @@ class DoomWallpaperService : WallpaperService() {
             if (width > 0 && height > 0) {
                 surfaceW = width
                 surfaceH = height
-                val budget = if (powerSaveActive) WALLPAPER_POWER_SAVE_PIXELS else WALLPAPER_MAX_PIXELS
-                doomSimulator.setViewportSize(width, height, maxPixels = budget)
+                doomSimulator.setViewportSize(width, height, maxPixels = currentPixelBudget(width, height))
             }
         }
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             visible = false
             handler.removeCallbacks(drawRunner)
-            handler.post { glRenderer.releaseWindowSurface() }
+            val latch = CountDownLatch(1)
+            val posted = handler.post {
+                try {
+                    glRenderer.releaseWindowSurface()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            if (posted) {
+                runCatching { latch.await(250L, TimeUnit.MILLISECONDS) }
+            }
             super.onSurfaceDestroyed(holder)
         }
 
@@ -160,7 +200,9 @@ class DoomWallpaperService : WallpaperService() {
 
         override fun onDestroy() {
             visible = false
-            isWallpaperEngineActive = false
+            if (activeEngineCount.decrementAndGet() < 0) {
+                activeEngineCount.set(0)
+            }
             runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefsListener) }
             handler.removeCallbacks(drawRunner)
             handler.post {
@@ -186,8 +228,7 @@ class DoomWallpaperService : WallpaperService() {
                     sh = rect.height()
                     surfaceW = sw
                     surfaceH = sh
-                    val budget = if (powerSaveActive) WALLPAPER_POWER_SAVE_PIXELS else WALLPAPER_MAX_PIXELS
-                    doomSimulator.setViewportSize(sw, sh, maxPixels = budget)
+                    doomSimulator.setViewportSize(sw, sh, maxPixels = currentPixelBudget(sw, sh))
                 } else {
                     return
                 }
@@ -207,6 +248,11 @@ class DoomWallpaperService : WallpaperService() {
             try {
                 DoomRenderSettings.gzdoomEnhanced = gzdoomEnhanced
                 bitmapPaint.isFilterBitmap = gzdoomEnhanced
+                val widgetMapSeq = DoomLiveWidgetController.currentMissionAdvanceSeq()
+                if (widgetMapSeq != lastHandledWidgetMapSeq) {
+                    lastHandledWidgetMapSeq = widgetMapSeq
+                    doomSimulator.nextMission()
+                }
 
                 // Multi-core raycast -> offload bloom, flashes, and scaling to GPU shader when GL is active
                 frame = doomSimulator.nextFrame(gpuPostProcess = glReady)
@@ -276,8 +322,7 @@ class DoomWallpaperService : WallpaperService() {
                 if (w != surfaceW || h != surfaceH) {
                     surfaceW = w
                     surfaceH = h
-                    val budget = if (powerSaveActive) WALLPAPER_POWER_SAVE_PIXELS else WALLPAPER_MAX_PIXELS
-                    doomSimulator.setViewportSize(w, h, maxPixels = budget)
+                    doomSimulator.setViewportSize(w, h, maxPixels = currentPixelBudget(w, h))
                 }
                 val bmpAspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()
                 val surfAspect = w.toFloat() / h.coerceAtLeast(1).toFloat()
@@ -303,7 +348,11 @@ class DoomWallpaperService : WallpaperService() {
                     if (measured > maxTextW) {
                         hudPaint.textSize = (baseSize * (maxTextW / measured)).coerceAtLeast(14f)
                     }
-                    val safeTop = (h * 0.055f).coerceIn(48f, 156f)
+                    val safeTop = if (h <= w * 1.25f) {
+                        (h * 0.03f).coerceIn(18f, 44f)
+                    } else {
+                        (h * 0.055f).coerceIn(48f, 156f)
+                    }
                     canvas.drawText(hudText, 24f, safeTop + hudPaint.textSize, hudPaint)
                 }
             } catch (t: Throwable) {

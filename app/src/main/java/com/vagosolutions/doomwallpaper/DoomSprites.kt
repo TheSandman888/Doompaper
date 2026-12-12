@@ -1141,18 +1141,36 @@ object DoomSprites {
         var bSum = 0f
         var wSum = 0f
 
-        fun accum(c: Int, w: Float) {
-            if (c == 0) return
-            rSum += ((c ushr 16) and 0xFF) * w
-            gSum += ((c ushr 8) and 0xFF) * w
-            bSum += (c and 0xFF) * w
+        val itx = 1f - tx
+        val ity = 1f - ty
+        if (c00 != 0) {
+            val w = itx * ity
+            rSum += ((c00 ushr 16) and 0xFF) * w
+            gSum += ((c00 ushr 8) and 0xFF) * w
+            bSum += (c00 and 0xFF) * w
             wSum += w
         }
-
-        accum(c00, (1f - tx) * (1f - ty))
-        accum(c10, tx * (1f - ty))
-        accum(c01, (1f - tx) * ty)
-        accum(c11, tx * ty)
+        if (c10 != 0) {
+            val w = tx * ity
+            rSum += ((c10 ushr 16) and 0xFF) * w
+            gSum += ((c10 ushr 8) and 0xFF) * w
+            bSum += (c10 and 0xFF) * w
+            wSum += w
+        }
+        if (c01 != 0) {
+            val w = itx * ty
+            rSum += ((c01 ushr 16) and 0xFF) * w
+            gSum += ((c01 ushr 8) and 0xFF) * w
+            bSum += (c01 and 0xFF) * w
+            wSum += w
+        }
+        if (c11 != 0) {
+            val w = tx * ty
+            rSum += ((c11 ushr 16) and 0xFF) * w
+            gSum += ((c11 ushr 8) and 0xFF) * w
+            bSum += (c11 and 0xFF) * w
+            wSum += w
+        }
 
         if (wSum <= 0.001f) return center
         val inv = 1f / wSum

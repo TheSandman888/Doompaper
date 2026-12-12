@@ -236,6 +236,12 @@ class DoomWallpaperGlRenderer {
         if (!isReady) return false
         return try {
             if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                val err = EGL14.eglGetError()
+                if (err == EGL14.EGL_CONTEXT_LOST) {
+                    release()
+                } else {
+                    releaseWindowSurface()
+                }
                 return false
             }
 
@@ -276,8 +282,9 @@ class DoomWallpaperGlRenderer {
             val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
             if (!swapped) {
                 val err = EGL14.eglGetError()
-                if (err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_CONTEXT_LOST) {
-                    releaseWindowSurface()
+                when (err) {
+                    EGL14.EGL_CONTEXT_LOST -> release()
+                    EGL14.EGL_BAD_SURFACE -> releaseWindowSurface()
                 }
             }
             swapped
@@ -423,8 +430,12 @@ class DoomWallpaperGlRenderer {
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, hudBitmap, 0)
         }
 
-        // Offset cleanly below the Android status bar / camera cutout
-        val safeTopPx = (surfaceHeight * 0.055f).coerceIn(48f, 156f)
+        // Offset cleanly below the Android status bar / camera cutout (compact on flip cover screens)
+        val safeTopPx = if (surfaceHeight <= surfaceWidth * 1.25f) {
+            (surfaceHeight * 0.03f).coerceIn(18f, 44f)
+        } else {
+            (surfaceHeight * 0.055f).coerceIn(48f, 156f)
+        }
         val ndcW = (bmpW.toFloat() / surfaceWidth.coerceAtLeast(1)) * 2f
         val ndcH = (bmpH.toFloat() / surfaceHeight.coerceAtLeast(1)) * 2f
         val left = -1f
@@ -620,8 +631,16 @@ class DoomWallpaperGlRenderer {
             eglDisplay = EGL14.EGL_NO_DISPLAY
         }
         eglConfig = null
+        sceneTexId = 0
+        hudTexId = 0
+        sceneProgram = 0
+        hudProgram = 0
         texWidth = 0
         texHeight = 0
+        lastQuadFrameW = 0
+        lastQuadFrameH = 0
+        lastQuadSurfW = 0
+        lastQuadSurfH = 0
         hudBitmap?.recycle()
         hudBitmap = null
         hudCanvas = null

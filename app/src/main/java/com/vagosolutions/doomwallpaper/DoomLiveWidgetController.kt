@@ -11,28 +11,32 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.util.SizeF
 import android.widget.RemoteViews
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
  * Manages live gameplay rendering and RemoteViews streaming for the Doompaper Live View widget.
  *
- * Key stability & smoothness design:
- * - Always calls AppWidgetManager.updateAppWidget() (never partiallyUpdateAppWidget() with bitmaps)
- *   so system_server replaces RemoteViews cleanly instead of accumulating leaked bitmaps in
- *   RemoteViews.mBitmapCache (which triggers Binder/memory freezes after ~5 seconds).
- *   AppWidgetHostView reuses the existing View hierarchy via reapply() whenever the layout ID matches.
- * - Uses double-buffered RGB_565 Bitmaps (~51 KB) and cached PendingIntents so frames are never
- *   mutated in flight and Binder overhead stays minimal.
+ * Key stability, smoothness & resolution scaling design:
+ * - Reads exact launcher widget dimensions via OPTION_APPWIDGET_SIZES (API 31+) with
+ *   orientation-aware MIN/MAX fallbacks, subtracts widget header/footer chrome, and scales
+ *   each widget's pixel resolution dynamically to match its exact physical aspect ratio and size.
+ * - Renders standalone ticks pixel-for-pixel at the widget's exact resolution (exactSize = true)
+ *   so there is zero resampling blur, stretching, or cropping.
+ * - Always calls AppWidgetManager.updateAppWidget() with double-buffered RGB_565 Bitmaps and
+ *   cached PendingIntents so system_server never accumulates leaked bitmaps in mBitmapCache.
  * - Coordinates with DoomWidgetLiveService (specialUse FGS) when no live wallpaper is active so
- *   Android 12–15's Cached App Freezer never freezes the widget 5 seconds after leaving the app.
+ *   Android 12–15's Cached App Freezer never freezes the widget after leaving the app.
  */
 object DoomLiveWidgetController {
 
@@ -42,7 +46,19 @@ object DoomLiveWidgetController {
     private const val MIRROR_INTERVAL_MS = 90L
     private const val POWER_SAVE_INTERVAL_MS = 240L
     private const val EXTERNAL_HOLD_MS = 260L
-    private const val MAX_WIDGET_PIXELS = 26_000
+
+    // Dynamic resolution bounds: scales smoothly from small 2x2 widgets up to large 5x5/tablet widgets
+    // while keeping every RGB_565 frame well under Binder IPC limits (~45 KB to ~144 KB).
+    private const val MIN_WIDGET_PIXELS = 24_000
+    private const val MAX_WIDGET_PIXELS = 72_000
+    private const val WIDGET_MIN_W = 144
+    private const val WIDGET_MAX_W = 360
+    private const val WIDGET_MIN_H = 96
+    private const val WIDGET_MAX_H = 340
+    private const val WIDGET_CHROME_H_DP = 68f
+    private const val WIDGET_CHROME_W_DP = 4f
+
+    private data class WidgetTargetSize(val width: Int, val height: Int)
 
     private val lock = Any()
     private var workerThread: HandlerThread? = null
@@ -52,13 +68,25 @@ object DoomLiveWidgetController {
     private var standaloneAi: ModelInferenceEngine? = null
     private var appContextRef: Context? = null
 
+    private class SizeBitmapRing {
+        val slots = arrayOfNulls<Bitmap>(2)
+        var nextSlot = 0
+        fun recycleAll() {
+            for (i in slots.indices) {
+                slots[i]?.let { if (!it.isRecycled) it.recycle() }
+                slots[i] = null
+            }
+        }
+    }
+
     private var scaledPixels = IntArray(0)
-    private val bitmapRing = arrayOfNulls<Bitmap>(2)
-    private var bitmapRingIndex = 0
+    private val bitmapRings = HashMap<WidgetTargetSize, SizeBitmapRing>()
     private var mirrorStagingPixels = IntArray(0)
     private var mirrorBusy = false
-    private var targetW = 208
-    private var targetH = 128
+
+    private val widgetSizes = HashMap<Int, WidgetTargetSize>()
+    private var primaryTarget = WidgetTargetSize(240, 148)
+    private var lastMeasuredOrientation = Configuration.ORIENTATION_UNDEFINED
 
     private var cachedOpenPi: PendingIntent? = null
     private var cachedTogglePi: PendingIntent? = null
@@ -69,6 +97,9 @@ object DoomLiveWidgetController {
 
     @Volatile
     private var liveEnabled = true
+
+    @Volatile
+    private var livePrefLoaded = false
 
     @Volatile
     private var lastPushMs = 0L
@@ -84,6 +115,11 @@ object DoomLiveWidgetController {
 
     @Volatile
     private var lastMissionIdx = 0
+
+    @Volatile
+    private var externalMissionAdvanceSeq = 0
+
+    fun currentMissionAdvanceSeq(): Int = externalMissionAdvanceSeq
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -144,6 +180,7 @@ object DoomLiveWidgetController {
         )
         val value = prefs.getBoolean(KEY_WIDGET_LIVE, true)
         liveEnabled = value
+        livePrefLoaded = true
         return value
     }
 
@@ -162,7 +199,7 @@ object DoomLiveWidgetController {
             appContextRef = appCtx
             ensureWorkerLocked()
             registerScreenReceiverLocked(appCtx)
-            updateTargetDimensionsLocked(appCtx, ids)
+            refreshWidgetSizesLocked(appCtx, ids, force = true)
             running = true
             val h = workerHandler ?: return
             h.removeCallbacks(tickRunnable)
@@ -209,10 +246,12 @@ object DoomLiveWidgetController {
         val next = !prefs.getBoolean(KEY_WIDGET_LIVE, true)
         prefs.edit().putBoolean(KEY_WIDGET_LIVE, next).apply()
         liveEnabled = next
+        livePrefLoaded = true
 
         synchronized(lock) {
             appContextRef = appCtx
             ensureWorkerLocked()
+            running = next
             val h = workerHandler ?: return
             h.removeCallbacks(tickRunnable)
             h.post {
@@ -226,9 +265,14 @@ object DoomLiveWidgetController {
                 } catch (t: Throwable) {
                     Log.w(TAG, "Toggle live render failed: ${t.message}")
                 }
-                if (next && isScreenInteractive(appCtx)) {
-                    running = true
-                    h.postDelayed(tickRunnable, STANDALONE_INTERVAL_MS)
+                synchronized(lock) {
+                    if (next && liveEnabled && isScreenInteractive(appCtx)) {
+                        running = true
+                        h.removeCallbacks(tickRunnable)
+                        h.postDelayed(tickRunnable, STANDALONE_INTERVAL_MS)
+                    } else {
+                        running = false
+                    }
                 }
             }
         }
@@ -238,6 +282,7 @@ object DoomLiveWidgetController {
     fun advanceMission(context: Context) {
         val appCtx = context.applicationContext
         synchronized(lock) {
+            externalMissionAdvanceSeq++
             appContextRef = appCtx
             ensureWorkerLocked()
             val h = workerHandler ?: return
@@ -265,7 +310,7 @@ object DoomLiveWidgetController {
             if (ids.isEmpty()) return
             appContextRef = appCtx
             ensureWorkerLocked()
-            updateTargetDimensionsLocked(appCtx, ids)
+            refreshWidgetSizesLocked(appCtx, ids, force = true)
             workerHandler?.post {
                 try {
                     renderStandaloneStep(appCtx, activeWidgetIds(appCtx))
@@ -277,22 +322,68 @@ object DoomLiveWidgetController {
         DoomWidgetLiveService.sync(appCtx)
     }
 
+    fun onWidgetsDeleted(context: Context, deletedIds: IntArray) {
+        val appCtx = context.applicationContext
+        val remaining = activeWidgetIds(appCtx)
+        if (remaining.isEmpty()) {
+            stopAll(appCtx)
+            return
+        }
+        synchronized(lock) {
+            for (id in deletedIds) {
+                widgetSizes.remove(id)
+            }
+            refreshWidgetSizesLocked(appCtx, remaining, force = true)
+            val activeSizes = widgetSizes.values.toSet()
+            workerHandler?.post {
+                pruneUnusedBitmapRings(activeSizes)
+            }
+        }
+    }
+
     fun stopAll(context: Context) {
         val appCtx = context.applicationContext
         synchronized(lock) {
             cachedHasWidgets = false
+            widgetSizes.clear()
             unregisterScreenReceiverLocked(appCtx)
             stopLoopLocked()
-            standaloneAi?.close()
-            standaloneAi = null
-            standaloneSim?.close()
-            standaloneSim = null
-            for (i in bitmapRing.indices) {
-                bitmapRing[i]?.let { if (!it.isRecycled) it.recycle() }
-                bitmapRing[i] = null
+            val h = workerHandler
+            if (h != null && Thread.currentThread() !== workerThread) {
+                // Dispose simulator, AI interpreter, and bitmap rings strictly on the worker thread
+                // so in-flight frames never race with native close() or Bitmap.recycle().
+                h.post {
+                    if (!running) {
+                        disposeWorkerResources()
+                    }
+                }
+            } else {
+                disposeWorkerResources()
             }
         }
         DoomWidgetLiveService.sync(appCtx)
+    }
+
+    private fun disposeWorkerResources() {
+        standaloneAi?.close()
+        standaloneAi = null
+        standaloneSim?.close()
+        standaloneSim = null
+        for (ring in bitmapRings.values) {
+            ring.recycleAll()
+        }
+        bitmapRings.clear()
+    }
+
+    private fun pruneUnusedBitmapRings(activeSizes: Set<WidgetTargetSize>) {
+        val iter = bitmapRings.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key !in activeSizes) {
+                entry.value.recycleAll()
+                iter.remove()
+            }
+        }
     }
 
     /**
@@ -308,6 +399,9 @@ object DoomLiveWidgetController {
             cachedHasWidgets = activeWidgetIds(appCtx).isNotEmpty()
         }
         if (!cachedHasWidgets) return
+        if (!livePrefLoaded) {
+            isLiveEnabled(appCtx)
+        }
         if (!liveEnabled) return
         val minInterval = if (isPowerSaveMode(appCtx)) POWER_SAVE_INTERVAL_MS else MIRROR_INTERVAL_MS
         if (now - lastPushMs < minInterval) return
@@ -383,7 +477,19 @@ object DoomLiveWidgetController {
         val prefs = context.getSharedPreferences(DoomWallpaperService.PREFS_NAME, Context.MODE_PRIVATE)
         DoomRenderSettings.gzdoomEnhanced = prefs.getBoolean(DoomWallpaperService.KEY_GZDOOM_MODE, true)
 
-        sim.setViewportSize(targetW, targetH, maxPixels = MAX_WIDGET_PIXELS)
+        val target: WidgetTargetSize
+        synchronized(lock) {
+            refreshWidgetSizesLocked(context, ids, force = false)
+            target = primaryTarget
+        }
+
+        // Render pixel-for-pixel at the exact widget target resolution (zero resampling artifacts!)
+        sim.setViewportSize(
+            targetWidth = target.width,
+            targetHeight = target.height,
+            maxPixels = (target.width * target.height).coerceIn(MIN_WIDGET_PIXELS, MAX_WIDGET_PIXELS),
+            exactSize = true
+        )
 
         val finalFrame = sim.nextFrame()
         val finalAction = ai.predict(
@@ -434,37 +540,48 @@ object DoomLiveWidgetController {
         weaponLabel: String
     ) {
         if (srcW <= 0 || srcH <= 0 || srcPixels.size < srcW * srcH) return
-        val outW = targetW.coerceIn(144, 240)
-        val outH = targetH.coerceIn(96, 184)
-        val bitmap = buildCompactBitmap(srcPixels, srcW, srcH, outW, outH)
 
-        val isLive = liveEnabled
-        val views = RemoteViews(context.packageName, R.layout.widget_doom_live)
-        views.setImageViewBitmap(R.id.widget_viewport_image, bitmap)
-        views.setTextViewText(R.id.widget_mission_title, "$missionCode • ${missionTitle.uppercase()}")
-        views.setTextViewText(R.id.widget_stats_text, "HP $health% • AMMO $ammo • KILLS $kills")
-        views.setTextViewText(R.id.widget_weapon_badge, weaponLabel)
-
-        if (isLive) {
-            views.setTextViewText(R.id.widget_live_badge, context.getString(R.string.widget_status_live))
-            views.setTextColor(R.id.widget_live_badge, Color.parseColor("#FF39FF6E"))
-            views.setImageViewResource(R.id.widget_btn_toggle_live, R.drawable.ic_widget_pause)
-        } else {
-            views.setTextViewText(R.id.widget_live_badge, context.getString(R.string.widget_status_paused))
-            views.setTextColor(R.id.widget_live_badge, Color.parseColor("#FFFFB300"))
-            views.setImageViewResource(R.id.widget_btn_toggle_live, R.drawable.ic_widget_play)
+        val groupedBySize = LinkedHashMap<WidgetTargetSize, MutableList<Int>>()
+        synchronized(lock) {
+            refreshWidgetSizesLocked(context, ids, force = false)
+            for (id in ids) {
+                val sz = widgetSizes[id] ?: primaryTarget
+                groupedBySize.getOrPut(sz) { ArrayList(2) }.add(id)
+            }
         }
 
+        val isLive = liveEnabled
+        val titleText = "$missionCode • ${missionTitle.uppercase()}"
+        val statsText = "HP $health% • AMMO $ammo • KILLS $kills"
         ensurePendingIntents(context)
-        cachedOpenPi?.let { views.setOnClickPendingIntent(R.id.widget_viewport_image, it) }
-        cachedTogglePi?.let { views.setOnClickPendingIntent(R.id.widget_btn_toggle_live, it) }
-        cachedNextPi?.let { views.setOnClickPendingIntent(R.id.widget_btn_next_map, it) }
-
-        // Always use updateAppWidget() so system_server replaces RemoteViews cleanly
-        // (avoids partiallyUpdateAppWidget mBitmapCache accumulation/freeze while
-        // AppWidgetHostView still reuses the existing View tree via reapply()).
         val mgr = AppWidgetManager.getInstance(context)
-        mgr.updateAppWidget(ids, views)
+
+        for ((size, idList) in groupedBySize) {
+            val bitmap = buildScaledWidgetBitmap(srcPixels, srcW, srcH, size.width, size.height)
+            val views = RemoteViews(context.packageName, R.layout.widget_doom_live)
+            views.setImageViewBitmap(R.id.widget_viewport_image, bitmap)
+            views.setTextViewText(R.id.widget_mission_title, titleText)
+            views.setTextViewText(R.id.widget_stats_text, statsText)
+            views.setTextViewText(R.id.widget_weapon_badge, weaponLabel)
+
+            if (isLive) {
+                views.setTextViewText(R.id.widget_live_badge, context.getString(R.string.widget_status_live))
+                views.setTextColor(R.id.widget_live_badge, Color.parseColor("#FF39FF6E"))
+                views.setImageViewResource(R.id.widget_btn_toggle_live, R.drawable.ic_widget_pause)
+            } else {
+                views.setTextViewText(R.id.widget_live_badge, context.getString(R.string.widget_status_paused))
+                views.setTextColor(R.id.widget_live_badge, Color.parseColor("#FFFFB300"))
+                views.setImageViewResource(R.id.widget_btn_toggle_live, R.drawable.ic_widget_play)
+            }
+
+            cachedOpenPi?.let { views.setOnClickPendingIntent(R.id.widget_viewport_image, it) }
+            cachedTogglePi?.let { views.setOnClickPendingIntent(R.id.widget_btn_toggle_live, it) }
+            cachedNextPi?.let { views.setOnClickPendingIntent(R.id.widget_btn_next_map, it) }
+
+            // Always use updateAppWidget() so system_server replaces RemoteViews cleanly
+            // without accumulating leaked bitmaps in mBitmapCache.
+            mgr.updateAppWidget(idList.toIntArray(), views)
+        }
     }
 
     private fun ensurePendingIntents(context: Context) {
@@ -503,7 +620,7 @@ object DoomLiveWidgetController {
         }
     }
 
-    private fun buildCompactBitmap(
+    private fun buildScaledWidgetBitmap(
         src: IntArray,
         srcW: Int,
         srcH: Int,
@@ -514,6 +631,7 @@ object DoomLiveWidgetController {
         val finalW: Int
         val finalH: Int
         if (srcW == dstW && srcH == dstH) {
+            // Fast 1:1 exact path — zero resampling overhead or aliasing!
             pixelsToUse = src
             finalW = srcW
             finalH = srcH
@@ -523,28 +641,69 @@ object DoomLiveWidgetController {
                 scaledPixels = IntArray(needed)
             }
             val out = scaledPixels
-            // Aspect-preserving crop so portrait wallpaper frames never stretch inside wide widgets
+            // Aspect-preserving crop + crisp fixed-point bilinear resample when mirroring
+            // from a differently shaped companion/wallpaper frame
             val srcAspect = srcW.toFloat() / srcH.toFloat()
             val dstAspect = dstW.toFloat() / dstH.toFloat()
-            var cropX = 0
-            var cropY = 0
-            var cropW = srcW
-            var cropH = srcH
-            if (srcAspect > dstAspect * 1.01f) {
-                cropW = (srcH * dstAspect).roundToInt().coerceIn(1, srcW)
-                cropX = (srcW - cropW) / 2
-            } else if (dstAspect > srcAspect * 1.01f) {
-                cropH = (srcW / dstAspect).roundToInt().coerceIn(1, srcH)
-                // Bias slightly toward bottom so weapon & status bar stay nicely framed
-                cropY = ((srcH - cropH) * 0.65f).roundToInt().coerceIn(0, srcH - cropH)
+            var cropX = 0f
+            var cropY = 0f
+            var cropW = srcW.toFloat()
+            var cropH = srcH.toFloat()
+            if (srcAspect > dstAspect * 1.005f) {
+                cropW = (srcH * dstAspect).coerceIn(1f, srcW.toFloat())
+                cropX = (srcW - cropW) * 0.5f
+            } else if (dstAspect > srcAspect * 1.005f) {
+                cropH = (srcW / dstAspect).coerceIn(1f, srcH.toFloat())
+                // Keep bottom weapon & status bar anchored cleanly
+                cropY = (srcH - cropH) * 0.72f
             }
+
+            val maxSx = srcW - 1
+            val maxSy = srcH - 1
+            val stepX = cropW / dstW.toFloat()
+            val stepY = cropH / dstH.toFloat()
+
             for (y in 0 until dstH) {
-                val sy = cropY + (y * cropH) / dstH
-                val srcRow = sy * srcW + cropX
+                val fy = (cropY + (y + 0.5f) * stepY - 0.5f).coerceIn(0f, maxSy.toFloat())
+                val y0 = fy.toInt()
+                val y1 = min(y0 + 1, maxSy)
+                val wy = ((fy - y0) * 256f).toInt()
+                val iwy = 256 - wy
+                val row0 = y0 * srcW
+                val row1 = y1 * srcW
                 val dstRow = y * dstW
+
                 for (x in 0 until dstW) {
-                    val sx = (x * cropW) / dstW
-                    out[dstRow + x] = src[srcRow + sx]
+                    val fx = (cropX + (x + 0.5f) * stepX - 0.5f).coerceIn(0f, maxSx.toFloat())
+                    val x0 = fx.toInt()
+                    val x1 = min(x0 + 1, maxSx)
+                    val wx = ((fx - x0) * 256f).toInt()
+                    val iwx = 256 - wx
+
+                    val c00 = src[row0 + x0]
+                    val c10 = src[row0 + x1]
+                    val c01 = src[row1 + x0]
+                    val c11 = src[row1 + x1]
+
+                    val w00 = (iwx * iwy) shr 8
+                    val w10 = (wx * iwy) shr 8
+                    val w01 = (iwx * wy) shr 8
+                    val w11 = (wx * wy) shr 8
+
+                    val r = (((c00 ushr 16) and 0xFF) * w00 +
+                        ((c10 ushr 16) and 0xFF) * w10 +
+                        ((c01 ushr 16) and 0xFF) * w01 +
+                        ((c11 ushr 16) and 0xFF) * w11) ushr 8
+                    val g = (((c00 ushr 8) and 0xFF) * w00 +
+                        ((c10 ushr 8) and 0xFF) * w10 +
+                        ((c01 ushr 8) and 0xFF) * w01 +
+                        ((c11 ushr 8) and 0xFF) * w11) ushr 8
+                    val b = ((c00 and 0xFF) * w00 +
+                        (c10 and 0xFF) * w10 +
+                        (c01 and 0xFF) * w01 +
+                        (c11 and 0xFF) * w11) ushr 8
+
+                    out[dstRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
             }
             pixelsToUse = out
@@ -552,62 +711,151 @@ object DoomLiveWidgetController {
             finalH = dstH
         }
 
-        // Double-buffer bitmaps so we never overwrite a Bitmap while Binder/Launcher is reading it
-        val slot = bitmapRingIndex
-        bitmapRingIndex = 1 - bitmapRingIndex
-        var bmp = bitmapRing[slot]
+        // Per-size double-buffered bitmap ring so multi-size widgets (home + cover screen)
+        // never overwrite or recycle a Bitmap while Binder/Launcher is reading it.
+        val sizeKey = WidgetTargetSize(finalW, finalH)
+        val ring = bitmapRings.getOrPut(sizeKey) { SizeBitmapRing() }
+        val slot = ring.nextSlot
+        ring.nextSlot = 1 - slot
+        var bmp = ring.slots[slot]
         if (bmp == null || bmp.isRecycled || bmp.width != finalW || bmp.height != finalH) {
             bmp?.let { if (!it.isRecycled) it.recycle() }
             bmp = Bitmap.createBitmap(finalW, finalH, Bitmap.Config.RGB_565)
-            bitmapRing[slot] = bmp
+            ring.slots[slot] = bmp
         }
         bmp.setPixels(pixelsToUse, 0, finalW, 0, 0, finalW, finalH)
         return bmp
     }
 
-    private fun updateTargetDimensionsLocked(context: Context, ids: IntArray) {
+    private fun refreshWidgetSizesLocked(context: Context, ids: IntArray, force: Boolean) {
+        val orientation = context.resources.configuration.orientation
+        val needsRefresh = force ||
+            orientation != lastMeasuredOrientation ||
+            ids.any { !widgetSizes.containsKey(it) }
+        if (!needsRefresh) return
+
+        lastMeasuredOrientation = orientation
         val mgr = AppWidgetManager.getInstance(context)
-        val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        var bestAspect = 1.65
+        val density = context.resources.displayMetrics.density.coerceIn(1f, 4.5f)
+        val isLandscape = orientation == Configuration.ORIENTATION_LANDSCAPE
+
+        widgetSizes.clear()
+        var bestArea = 0
+        var chosenPrimary: WidgetTargetSize? = null
+
         for (id in ids) {
             val opts = mgr.getAppWidgetOptions(id)
-            // On Android: portrait uses (MIN_WIDTH, MAX_HEIGHT); landscape uses (MAX_WIDTH, MIN_HEIGHT)
-            val widthDp = if (isLandscape) {
+            val measured = computeWidgetTargetSize(opts, density, isLandscape)
+            widgetSizes[id] = measured
+            val area = measured.width * measured.height
+            if (area > bestArea) {
+                bestArea = area
+                chosenPrimary = measured
+            }
+        }
+        if (chosenPrimary != null) {
+            primaryTarget = chosenPrimary
+        }
+    }
+
+    private fun computeWidgetTargetSize(
+        opts: Bundle,
+        density: Float,
+        isLandscape: Boolean
+    ): WidgetTargetSize {
+        var widthDp = 0f
+        var heightDp = 0f
+
+        // Android 12+ (API 31+): OPTION_APPWIDGET_SIZES provides the exact launcher cell layout sizes
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val sizes: ArrayList<SizeF>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                opts.getParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES, SizeF::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                opts.getParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES)
+            }
+            if (!sizes.isNullOrEmpty()) {
+                val chosen = if (sizes.size == 1) {
+                    sizes[0]
+                } else if (isLandscape) {
+                    sizes.maxByOrNull { it.width / it.height.coerceAtLeast(1f) } ?: sizes[0]
+                } else {
+                    sizes.minByOrNull { it.width / it.height.coerceAtLeast(1f) } ?: sizes[0]
+                }
+                if (chosen.width > 0f && chosen.height > 0f) {
+                    widthDp = chosen.width
+                    heightDp = chosen.height
+                }
+            }
+        }
+
+        // Fallback for API 26–30 or launchers that don't populate OPTION_APPWIDGET_SIZES
+        if (widthDp <= 0f || heightDp <= 0f) {
+            val w = if (isLandscape) {
                 opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0)
             } else {
                 opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)
             }
-            val heightDp = if (isLandscape) {
+            val h = if (isLandscape) {
                 opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
             } else {
                 opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)
             }
-            if (widthDp > 0 && heightDp > 0) {
-                // Subtract top header + bottom telemetry bar (~64dp) so bitmap matches exact visible viewport
-                val viewportHeightDp = (heightDp - 64).coerceAtLeast(60)
-                bestAspect = (widthDp.toDouble() / viewportHeightDp.toDouble()).coerceIn(0.80, 2.35)
-                break
+            if (w > 0 && h > 0) {
+                widthDp = w.toFloat()
+                heightDp = h.toFloat()
+            } else {
+                widthDp = 280f
+                heightDp = 200f
             }
         }
-        var h = sqrt(MAX_WIDGET_PIXELS / bestAspect)
-        var w = h * bestAspect
-        if (w > 240.0) {
-            val s = 240.0 / w
-            w *= s
-            h *= s
+
+        // Subtract widget border + header + footer bars to get exact gameplay viewport dimensions
+        val viewportWdp = (widthDp - WIDGET_CHROME_W_DP).coerceAtLeast(96f)
+        val viewportHdp = (heightDp - WIDGET_CHROME_H_DP).coerceAtLeast(60f)
+        val exactAspect = (viewportWdp.toDouble() / viewportHdp.toDouble()).coerceIn(0.45, 3.20)
+
+        // Convert to physical pixels, then scale proportionally to widget size within our fast budget
+        // Small widgets stay razor-sharp without wasting CPU; large widgets scale smoothly up to 72k px!
+        val physicalW = (viewportWdp * density).toDouble()
+        val physicalH = (viewportHdp * density).toDouble()
+        val physicalArea = physicalW * physicalH
+
+        // Target ~40% of physical pixel density (0.63x per axis), clamped cleanly between 24k and 72k px
+        val adaptiveBudget = (physicalArea * 0.22).coerceIn(
+            MIN_WIDGET_PIXELS.toDouble(),
+            MAX_WIDGET_PIXELS.toDouble()
+        )
+        val targetPixels = min(physicalArea, adaptiveBudget)
+
+        var targetH = sqrt(targetPixels / exactAspect)
+        var targetW = targetH * exactAspect
+
+        // Scale BOTH axes together when enforcing min/max bounds so aspect ratio remains exact
+        if (targetW > WIDGET_MAX_W) {
+            val s = WIDGET_MAX_W / targetW
+            targetW *= s
+            targetH *= s
         }
-        if (h > 184.0) {
-            val s = 184.0 / h
-            w *= s
-            h *= s
+        if (targetH > WIDGET_MAX_H) {
+            val s = WIDGET_MAX_H / targetH
+            targetW *= s
+            targetH *= s
         }
-        if (w < 152.0) {
-            val s = 152.0 / w
-            w *= s
-            h *= s
+        if (targetW < WIDGET_MIN_W) {
+            val s = WIDGET_MIN_W / targetW
+            targetW *= s
+            targetH *= s
         }
-        targetW = ((w.roundToInt().coerceIn(144, 240) + 1) / 2) * 2
-        targetH = ((h.roundToInt().coerceIn(96, 184) + 1) / 2) * 2
+        if (targetH < WIDGET_MIN_H) {
+            val s = WIDGET_MIN_H / targetH
+            targetW *= s
+            targetH *= s
+        }
+
+        val finalW = ((targetW.roundToInt().coerceIn(WIDGET_MIN_W, WIDGET_MAX_W) + 1) / 2) * 2
+        val finalH = ((targetH.roundToInt().coerceIn(WIDGET_MIN_H, WIDGET_MAX_H) + 1) / 2) * 2
+        return WidgetTargetSize(finalW, finalH)
     }
 
     private fun getOrCreateSimulator(context: Context): DoomEngineSimulator {

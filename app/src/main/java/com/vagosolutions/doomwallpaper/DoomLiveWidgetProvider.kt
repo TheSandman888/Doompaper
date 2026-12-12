@@ -40,6 +40,11 @@ class DoomLiveWidgetProvider : AppWidgetProvider() {
         DoomLiveWidgetController.onOptionsChanged(context)
     }
 
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        DoomLiveWidgetController.onWidgetsDeleted(context, appWidgetIds)
+    }
+
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
         DoomLiveWidgetController.stopAll(context)

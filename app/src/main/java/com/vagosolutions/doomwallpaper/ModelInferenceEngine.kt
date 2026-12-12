@@ -103,8 +103,6 @@ class ModelInferenceEngine(
     private val multiInputs: Array<Any> = arrayOf(inputIdsBuffer, depthIdsBuffer)
     private val multiOutputs: HashMap<Int, Any> = hashMapOf(0 to outputLogits)
 
-    private var stalledFrames = 0
-
     @Volatile
     var hardwareNpuDetected: Boolean = false
         private set
@@ -324,10 +322,10 @@ class ModelInferenceEngine(
     }
 
     private fun loadMappedAsset(context: Context, assetName: String): MappedByteBuffer {
-        val fd: AssetFileDescriptor = context.assets.openFd(assetName)
-        FileInputStream(fd.fileDescriptor).use { fis ->
-            val channel = fis.channel
-            return channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+        return context.assets.openFd(assetName).use { fd ->
+            FileInputStream(fd.fileDescriptor).use { fis ->
+                fis.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+            }
         }
     }
 
@@ -407,7 +405,8 @@ class ModelInferenceEngine(
             combatTargetDist = combatTargetDist
         )
 
-        val logits = if (activeInterpreter != null && hasSlmPrediction && !stuckNudgeActive && !waitingAtDoor) {
+        val useSlmFused = activeInterpreter != null && hasSlmPrediction && !stuckNudgeActive && !waitingAtDoor
+        val logits = if (useSlmFused) {
             synchronized(slmLogitsLock) {
                 slmReadScratch[0] = latestSlmLogits[0]
                 slmReadScratch[1] = latestSlmLogits[1]
@@ -429,7 +428,7 @@ class ModelInferenceEngine(
             }
             tactical
         }
-        return decodeCompositeAction(logits)
+        return decodeCompositeAction(logits, useNeuralDecode = useSlmFused)
     }
 
     private fun runMultiVecTacticalPolicy(
@@ -455,12 +454,6 @@ class ModelInferenceEngine(
                     }
                 }
             }
-        }
-
-        if (!movedLastStep && !waitingAtDoor) {
-            stalledFrames++
-        } else {
-            stalledFrames = 0
         }
 
         var shootLogit = -3.0f
@@ -606,15 +599,15 @@ class ModelInferenceEngine(
         }
     }
 
-    private fun decodeCompositeAction(logits: FloatArray): IntArray {
+    private fun decodeCompositeAction(logits: FloatArray, useNeuralDecode: Boolean): IntArray {
         val probs = softmaxIntoScratch(logits)
-        lastActionProbs = probs
+        lastActionProbs = probs.copyOf()
         val out = actionScratch
         out[0] = 0
         out[1] = 0
         out[2] = 0
         out[3] = 0
-        if (interpreter == null || !hasSlmPrediction) {
+        if (!useNeuralDecode) {
             if (logits[ACT_SHOOT] > 0f) out[ACT_SHOOT] = 1
             if (logits[ACT_MOVE_FORWARD] > 0f) out[ACT_MOVE_FORWARD] = 1
             if (logits[ACT_TURN_LEFT] > 0f && logits[ACT_TURN_LEFT] >= logits[ACT_TURN_RIGHT]) {

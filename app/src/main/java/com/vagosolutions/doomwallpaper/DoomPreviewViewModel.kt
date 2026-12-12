@@ -104,18 +104,23 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
     @Volatile
     private var paused = false
 
-    init {
-        DoomLiveWidgetController.ensureRunning(application, renderImmediately = false)
-        viewModelScope.launch(Dispatchers.Default) {
-            var frameCounter = 0L
-            while (isActive) {
-                if (paused) {
-                    delay(80L)
-                    continue
+    private var lastHandledWidgetMapSeq = DoomLiveWidgetController.currentMissionAdvanceSeq()
+
+    private val renderLoopJob = viewModelScope.launch(Dispatchers.Default) {
+        var frameCounter = 0L
+        while (isActive) {
+            if (paused) {
+                delay(80L)
+                continue
+            }
+            val t0 = System.nanoTime()
+            try {
+                val widgetMapSeq = DoomLiveWidgetController.currentMissionAdvanceSeq()
+                if (widgetMapSeq != lastHandledWidgetMapSeq) {
+                    lastHandledWidgetMapSeq = widgetMapSeq
+                    simulator.nextMission()
                 }
-                val t0 = System.nanoTime()
-                try {
-                    val frame = simulator.nextFrame()
+                val frame = simulator.nextFrame()
                     val action = inferenceEngine.predict(
                         ascii = frame.asciiFrame,
                         depth = frame.depthBuffer,
@@ -208,10 +213,13 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
                     delay(50L)
                 }
 
-                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-                delay((33L - elapsedMs).coerceAtLeast(1L))
-            }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            delay((33L - elapsedMs).coerceAtLeast(1L))
         }
+    }
+
+    init {
+        DoomLiveWidgetController.ensureRunning(application, renderImmediately = false)
     }
 
     fun updateViewportSize(widthPx: Int, heightPx: Int) {
@@ -365,8 +373,10 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     override fun onCleared() {
+        paused = true
+        renderLoopJob.cancel()
+        super.onCleared()
         simulator.close()
         inferenceEngine.close()
-        super.onCleared()
     }
 }

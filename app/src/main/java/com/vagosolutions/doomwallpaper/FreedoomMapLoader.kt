@@ -917,6 +917,12 @@ object FreedoomMapLoader {
     }
 
     private fun readSlice(raf: RandomAccessFile, slice: WadLumpSlice): ByteArray {
+        val fileLen = raf.length()
+        if (slice.size <= 0 || slice.size > 16 * 1024 * 1024 ||
+            slice.filePos < 0L || slice.filePos + slice.size.toLong() > fileLen
+        ) {
+            return ByteArray(0)
+        }
         val out = ByteArray(slice.size)
         raf.seek(slice.filePos)
         raf.readFully(out)

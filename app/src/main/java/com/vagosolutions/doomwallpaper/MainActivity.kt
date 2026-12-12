@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DevicesFold
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Gavel
@@ -77,6 +79,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -111,19 +114,39 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_FORCE_FULL_DASHBOARD = "com.vagosolutions.doomwallpaper.EXTRA_FORCE_FULL_DASHBOARD"
+    }
+
+    private var forceFullDashboardRequest by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        forceFullDashboardRequest = intent?.getBooleanExtra(EXTRA_FORCE_FULL_DASHBOARD, false) == true
         enableEdgeToEdge()
         setContent {
             DoomWallpaperTheme {
-                DoomCompanionScreen()
+                DoomCompanionScreen(
+                    forceFullDashboardRequested = forceFullDashboardRequest,
+                    onConsumeForceFullDashboard = { forceFullDashboardRequest = false }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_FORCE_FULL_DASHBOARD, false)) {
+            forceFullDashboardRequest = true
         }
     }
 }
 
 @Composable
 fun DoomCompanionScreen(
+    forceFullDashboardRequested: Boolean = false,
+    onConsumeForceFullDashboard: () -> Unit = {},
     viewModel: DoomPreviewViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -132,9 +155,18 @@ fun DoomCompanionScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var showCreditsDialog by remember { mutableStateOf(false) }
+    var showCoverDeployDialog by remember { mutableStateOf(false) }
+    var forceFullDashboardOnCover by remember { mutableStateOf(forceFullDashboardRequested) }
+    LaunchedEffect(forceFullDashboardRequested) {
+        if (forceFullDashboardRequested) {
+            forceFullDashboardOnCover = true
+            onConsumeForceFullDashboard()
+        }
+    }
     val pickerUnavailableMsg = stringResource(R.string.wallpaper_picker_unavailable)
     val widgetPinRequestedMsg = stringResource(R.string.widget_pin_requested)
     val widgetPinManualHint = stringResource(R.string.widget_pin_manual_hint)
+    val coverLaunchedMsg = stringResource(R.string.cover_screen_launched_msg)
     val wadPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -216,6 +248,28 @@ fun DoomCompanionScreen(
                     .widthIn(max = 1140.dp)
                     .fillMaxSize()
             ) {
+                // Auto-switch into full-bleed Cover Screen Player when launched directly on a
+                // Galaxy Z Flip Flex Window or Motorola Razr External Display
+                val isCoverDisplay = CoverScreenHelper.isRunningOnSecondaryDisplay(context) ||
+                    (maxWidth <= 420.dp && maxHeight <= 440.dp)
+                BackHandler(enabled = isCoverDisplay && forceFullDashboardOnCover) {
+                    forceFullDashboardOnCover = false
+                }
+                if (isCoverDisplay && !forceFullDashboardOnCover) {
+                    FullBleedCoverPlayer(
+                        uiState = uiState,
+                        onViewportMeasured = viewModel::updateViewportSize,
+                        onNextMap = {
+                            val nextIdx = (uiState.missionIndex + 1) % uiState.missionCodes.size.coerceAtLeast(1)
+                            viewModel.selectMission(nextIdx)
+                        },
+                        onReset = viewModel::resetSimulation,
+                        onToggleHud = viewModel::toggleHudOverlay,
+                        onExpandFullControls = { forceFullDashboardOnCover = true }
+                    )
+                    return@BoxWithConstraints
+                }
+
                 val isCompactWidth = maxWidth < 380.dp
                 val isExpandedWidth = maxWidth >= 840.dp
                 val isWide = (maxWidth > maxHeight && maxWidth >= 560.dp) || isExpandedWidth
@@ -289,7 +343,8 @@ fun DoomCompanionScreen(
                             )
                             PrimaryWallpaperCta(
                                 onSetWallpaper = launchWallpaperPicker,
-                                onAddWidget = pinLiveWidget
+                                onAddWidget = pinLiveWidget,
+                                onOpenCoverDeploy = { showCoverDeployDialog = true }
                             )
                             CreditsFooterButton(onClick = { showCreditsDialog = true })
                             Spacer(modifier = Modifier.height(4.dp))
@@ -355,7 +410,8 @@ fun DoomCompanionScreen(
                             if (!pinCta) {
                                 PrimaryWallpaperCta(
                                     onSetWallpaper = launchWallpaperPicker,
-                                    onAddWidget = pinLiveWidget
+                                    onAddWidget = pinLiveWidget,
+                                    onOpenCoverDeploy = { showCoverDeployDialog = true }
                                 )
                             }
                             CreditsFooterButton(onClick = { showCreditsDialog = true })
@@ -364,7 +420,8 @@ fun DoomCompanionScreen(
                         if (pinCta) {
                             PrimaryWallpaperCta(
                                 onSetWallpaper = launchWallpaperPicker,
-                                onAddWidget = pinLiveWidget
+                                onAddWidget = pinLiveWidget,
+                                onOpenCoverDeploy = { showCoverDeployDialog = true }
                             )
                         }
                     }
@@ -391,6 +448,24 @@ fun DoomCompanionScreen(
 
     if (showCreditsDialog) {
         CreditsDialog(onDismiss = { showCreditsDialog = false })
+    }
+
+    if (showCoverDeployDialog) {
+        val env = remember(showCoverDeployDialog) { CoverScreenHelper.inspectEnvironment(context) }
+        CoverScreenDeployDialog(
+            env = env,
+            onDismiss = { showCoverDeployDialog = false },
+            onLaunchOnDisplay = { displayId ->
+                val launched = CoverScreenHelper.launchCoverActivity(context, displayId)
+                if (launched && displayId != null) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar(coverLaunchedMsg)
+                    }
+                }
+            },
+            onSetWallpaper = launchWallpaperPicker,
+            onAddWidget = pinLiveWidget
+        )
     }
 }
 
@@ -1406,126 +1481,158 @@ private fun FreedoomAssetsCard(
 @Composable
 private fun PrimaryWallpaperCta(
     onSetWallpaper: () -> Unit,
-    onAddWidget: () -> Unit
+    onAddWidget: () -> Unit,
+    onOpenCoverDeploy: () -> Unit
 ) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val stackButtons = maxWidth < 330.dp
-        if (stackButtons) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onSetWallpaper,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 50.dp)
-                        .testTag("set_live_wallpaper_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = HellfireCrimson,
-                        contentColor = Color.White
-                    )
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val stackButtons = maxWidth < 330.dp
+            if (stackButtons) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Wallpaper,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = stringResource(R.string.set_live_wallpaper),
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                    Button(
+                        onClick = onSetWallpaper,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 50.dp)
+                            .testTag("set_live_wallpaper_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = HellfireCrimson,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Wallpaper,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.set_live_wallpaper),
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
-                OutlinedButton(
-                    onClick = onAddWidget,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 50.dp)
-                        .testTag("add_live_widget_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
-                    border = BorderStroke(1.2.dp, PhosphorGreen.copy(alpha = 0.78f))
+                    OutlinedButton(
+                        onClick = onAddWidget,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 50.dp)
+                            .testTag("add_live_widget_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
+                        border = BorderStroke(1.2.dp, PhosphorGreen.copy(alpha = 0.78f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Widgets,
+                            contentDescription = null,
+                            tint = PhosphorGreen,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.add_live_widget),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = PhosphorGreen,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Widgets,
-                        contentDescription = null,
-                        tint = PhosphorGreen,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = stringResource(R.string.add_live_widget),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = PhosphorGreen,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Button(
+                        onClick = onSetWallpaper,
+                        modifier = Modifier
+                            .weight(1.1f)
+                            .defaultMinSize(minHeight = 50.dp)
+                            .testTag("set_live_wallpaper_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp, horizontal = 12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = HellfireCrimson,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Wallpaper,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.set_live_wallpaper),
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onAddWidget,
+                        modifier = Modifier
+                            .weight(0.95f)
+                            .defaultMinSize(minHeight = 50.dp)
+                            .testTag("add_live_widget_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(vertical = 12.dp, horizontal = 12.dp),
+                        border = BorderStroke(1.2.dp, PhosphorGreen.copy(alpha = 0.78f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Widgets,
+                            contentDescription = null,
+                            tint = PhosphorGreen,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.add_live_widget),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = PhosphorGreen,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onSetWallpaper,
-                    modifier = Modifier
-                        .weight(1.1f)
-                        .defaultMinSize(minHeight = 50.dp)
-                        .testTag("set_live_wallpaper_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = HellfireCrimson,
-                        contentColor = Color.White
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Wallpaper,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.set_live_wallpaper),
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+        }
 
-                OutlinedButton(
-                    onClick = onAddWidget,
-                    modifier = Modifier
-                        .weight(0.95f)
-                        .defaultMinSize(minHeight = 50.dp)
-                        .testTag("add_live_widget_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 12.dp),
-                    border = BorderStroke(1.2.dp, PhosphorGreen.copy(alpha = 0.78f))
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Widgets,
-                        contentDescription = null,
-                        tint = PhosphorGreen,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.add_live_widget),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = PhosphorGreen,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
+        OutlinedButton(
+            onClick = onOpenCoverDeploy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("deploy_cover_screen_button"),
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(vertical = 10.dp, horizontal = 14.dp),
+            border = BorderStroke(1.1.dp, EmberAmber.copy(alpha = 0.72f))
+        ) {
+            Icon(
+                imageVector = Icons.Default.DevicesFold,
+                contentDescription = null,
+                tint = EmberAmber,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.cover_screen_button),
+                style = MaterialTheme.typography.titleSmall,
+                color = EmberAmber,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

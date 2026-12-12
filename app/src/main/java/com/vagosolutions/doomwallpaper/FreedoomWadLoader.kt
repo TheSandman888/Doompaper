@@ -447,6 +447,12 @@ object FreedoomWadLoader {
     }
 
     private fun readLump(raf: RandomAccessFile, entry: LumpEntry): ByteArray {
+        val fileLen = raf.length()
+        if (entry.size <= 0 || entry.size > 32 * 1024 * 1024 ||
+            entry.filePos < 0L || entry.filePos + entry.size.toLong() > fileLen
+        ) {
+            return ByteArray(0)
+        }
         val out = ByteArray(entry.size)
         raf.seek(entry.filePos)
         raf.readFully(out)
