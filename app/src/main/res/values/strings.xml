@@ -44,4 +44,7 @@
     <string name="widget_next_map_desc">Advance AI to next map</string>
     <string name="widget_pin_requested">Live View widget ready to add to your home screen.</string>
     <string name="widget_pin_manual_hint">Long-press your home screen and pick Widgets &gt; Doompaper Live View.</string>
+    <string name="credits_button">Credits &amp; Legal Notices</string>
+    <string name="credits_dialog_title">Credits &amp; Legal Notices</string>
+    <string name="credits_dialog_subtitle">Open-source licenses, attributions &amp; disclaimers</string>
 </resources>

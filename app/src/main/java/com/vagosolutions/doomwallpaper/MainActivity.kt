@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
@@ -73,11 +74,14 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -127,6 +131,7 @@ fun DoomCompanionScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    var showCreditsDialog by remember { mutableStateOf(false) }
     val pickerUnavailableMsg = stringResource(R.string.wallpaper_picker_unavailable)
     val widgetPinRequestedMsg = stringResource(R.string.widget_pin_requested)
     val widgetPinManualHint = stringResource(R.string.widget_pin_manual_hint)
@@ -286,6 +291,7 @@ fun DoomCompanionScreen(
                                 onSetWallpaper = launchWallpaperPicker,
                                 onAddWidget = pinLiveWidget
                             )
+                            CreditsFooterButton(onClick = { showCreditsDialog = true })
                             Spacer(modifier = Modifier.height(4.dp))
                         }
                     }
@@ -352,6 +358,7 @@ fun DoomCompanionScreen(
                                     onAddWidget = pinLiveWidget
                                 )
                             }
+                            CreditsFooterButton(onClick = { showCreditsDialog = true })
                             Spacer(modifier = Modifier.height(4.dp))
                         }
                         if (pinCta) {
@@ -380,6 +387,10 @@ fun DoomCompanionScreen(
             onSyncFreedoomPhase2 = { viewModel.syncFreedoomRepo(2) },
             onToggleNavMeshOverlay = viewModel::toggleNavMeshOverlay
         )
+    }
+
+    if (showCreditsDialog) {
+        CreditsDialog(onDismiss = { showCreditsDialog = false })
     }
 }
 
@@ -1350,5 +1361,30 @@ private fun PrimaryWallpaperCta(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+@Composable
+private fun CreditsFooterButton(onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("open_credits_button"),
+        shape = RoundedCornerShape(10.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Default.Gavel,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = stringResource(R.string.credits_button),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
