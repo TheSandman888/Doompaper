@@ -222,6 +222,8 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
         paused = isPaused
         if (isPaused) {
             DoomLiveWidgetController.onCompanionAppPaused(getApplication())
+        } else {
+            DoomWidgetLiveService.sync(getApplication())
         }
     }
 

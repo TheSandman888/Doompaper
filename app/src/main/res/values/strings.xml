@@ -47,4 +47,9 @@
     <string name="credits_button">Credits &amp; Legal Notices</string>
     <string name="credits_dialog_title">Credits &amp; Legal Notices</string>
     <string name="credits_dialog_subtitle">Open-source licenses, attributions &amp; disclaimers</string>
+    <string name="widget_service_channel_name">Live Widget Renderer</string>
+    <string name="widget_service_channel_desc">Keeps the Doompaper home-screen widget smoothly animated without OS freeze</string>
+    <string name="widget_service_notif_title">Doompaper Live Widget active</string>
+    <string name="widget_service_notif_body">Streaming autonomous gameplay to your home screen widget</string>
+    <string name="widget_service_action_pause">Pause Widget</string>
 </resources>

@@ -26,6 +26,10 @@ class DoomWallpaperService : WallpaperService() {
         private const val WALLPAPER_POWER_SAVE_PIXELS = 42_000
         private const val TARGET_FRAME_MS = 33L
         private const val POWER_SAVE_FRAME_MS = 66L
+
+        @Volatile
+        var isWallpaperEngineActive: Boolean = false
+            private set
     }
 
     override fun onCreateEngine(): Engine = DoomEngine()
@@ -122,6 +126,8 @@ class DoomWallpaperService : WallpaperService() {
             handler = Handler(renderThread.looper)
             inferenceEngine = ModelInferenceEngine(applicationContext)
             doomSimulator = DoomEngineSimulator(applicationContext, "doom1.wad")
+            isWallpaperEngineActive = true
+            DoomWidgetLiveService.sync(applicationContext)
         }
 
         override fun onSurfaceChanged(
@@ -154,6 +160,7 @@ class DoomWallpaperService : WallpaperService() {
 
         override fun onDestroy() {
             visible = false
+            isWallpaperEngineActive = false
             runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefsListener) }
             handler.removeCallbacks(drawRunner)
             handler.post {
@@ -164,6 +171,7 @@ class DoomWallpaperService : WallpaperService() {
                 frameBitmap = null
                 renderThread.quitSafely()
             }
+            DoomWidgetLiveService.sync(applicationContext)
             super.onDestroy()
         }
 

@@ -24,21 +24,25 @@ import kotlin.math.sqrt
 /**
  * Manages live gameplay rendering and RemoteViews streaming for the Doompaper Live View widget.
  *
- * - Mirrors frames from the companion app or live wallpaper when active (zero duplicate CPU work).
- * - Uses adaptive ~14 FPS pacing with compact RGB_565 bitmaps (~58 KB) and delta-only
- *   partiallyUpdateAppWidget ticks so widget playback stays smooth without lagging the launcher.
- * - Computes orientation-aware widget aspect ratios so resized widgets scale with zero distortion.
+ * Key stability & smoothness design:
+ * - Always calls AppWidgetManager.updateAppWidget() (never partiallyUpdateAppWidget() with bitmaps)
+ *   so system_server replaces RemoteViews cleanly instead of accumulating leaked bitmaps in
+ *   RemoteViews.mBitmapCache (which triggers Binder/memory freezes after ~5 seconds).
+ *   AppWidgetHostView reuses the existing View hierarchy via reapply() whenever the layout ID matches.
+ * - Uses double-buffered RGB_565 Bitmaps (~51 KB) and cached PendingIntents so frames are never
+ *   mutated in flight and Binder overhead stays minimal.
+ * - Coordinates with DoomWidgetLiveService (specialUse FGS) when no live wallpaper is active so
+ *   Android 12–15's Cached App Freezer never freezes the widget 5 seconds after leaving the app.
  */
 object DoomLiveWidgetController {
 
     private const val TAG = "DoomLiveWidget"
     private const val KEY_WIDGET_LIVE = "widget_live_enabled"
-    private const val STANDALONE_INTERVAL_MS = 72L
-    private const val MIRROR_INTERVAL_MS = 72L
-    private const val POWER_SAVE_INTERVAL_MS = 220L
-    private const val EXTERNAL_HOLD_MS = 240L
-    private const val MAX_WIDGET_PIXELS = 30_000
-    private const val FULL_BIND_REFRESH_INTERVAL = 240
+    private const val STANDALONE_INTERVAL_MS = 90L
+    private const val MIRROR_INTERVAL_MS = 90L
+    private const val POWER_SAVE_INTERVAL_MS = 240L
+    private const val EXTERNAL_HOLD_MS = 260L
+    private const val MAX_WIDGET_PIXELS = 26_000
 
     private val lock = Any()
     private var workerThread: HandlerThread? = null
@@ -49,16 +53,16 @@ object DoomLiveWidgetController {
     private var appContextRef: Context? = null
 
     private var scaledPixels = IntArray(0)
-    private var reusableBitmap: Bitmap? = null
+    private val bitmapRing = arrayOfNulls<Bitmap>(2)
+    private var bitmapRingIndex = 0
     private var mirrorStagingPixels = IntArray(0)
     private var mirrorBusy = false
-    private var targetW = 224
-    private var targetH = 136
-    private var partialTickCounter = 0
-    private var needsFullBind = true
-    private var lastBoundMissionTitle: String? = null
-    private var lastBoundStats: String? = null
-    private var lastBoundWeapon: String? = null
+    private var targetW = 208
+    private var targetH = 128
+
+    private var cachedOpenPi: PendingIntent? = null
+    private var cachedTogglePi: PendingIntent? = null
+    private var cachedNextPi: PendingIntent? = null
 
     @Volatile
     private var running = false
@@ -88,7 +92,7 @@ object DoomLiveWidgetController {
 
             val ids = activeWidgetIds(ctx)
             if (ids.isEmpty()) {
-                stopLoopLocked()
+                stopAll(ctx)
                 return
             }
 
@@ -100,11 +104,13 @@ object DoomLiveWidgetController {
 
             val startMs = SystemClock.uptimeMillis()
             val externalActive = (startMs - lastExternalPublishMs) < EXTERNAL_HOLD_MS
+            var failedPush = false
             if (!externalActive) {
                 try {
-                    renderStandaloneStep(ctx, ids, forceFullBind = needsFullBind)
+                    renderStandaloneStep(ctx, ids)
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Standalone widget frame failed", t)
+                    failedPush = true
+                    Log.w(TAG, "Standalone widget frame transient failure: ${t.message}")
                 }
             }
 
@@ -112,36 +118,23 @@ object DoomLiveWidgetController {
             synchronized(lock) {
                 if (running && liveEnabled && isScreenInteractive(ctx)) {
                     val baseInterval = if (isPowerSaveMode(ctx)) POWER_SAVE_INTERVAL_MS else STANDALONE_INTERVAL_MS
-                    // Adaptive backpressure: run at ~14 FPS on fast devices, auto-pace if launcher IPC is slow
-                    val targetInterval = if (!externalActive && elapsedMs > 36L) {
-                        maxOf(baseInterval, elapsedMs * 2L).coerceAtMost(320L)
-                    } else {
-                        baseInterval
+                    val targetInterval = when {
+                        failedPush -> 220L
+                        !externalActive && elapsedMs > 44L -> maxOf(baseInterval, elapsedMs * 2L).coerceAtMost(320L)
+                        else -> baseInterval
                     }
-                    val delayMs = (targetInterval - elapsedMs).coerceAtLeast(8L)
+                    val delayMs = (targetInterval - elapsedMs).coerceAtLeast(10L)
                     workerHandler?.postDelayed(this, delayMs)
                 }
             }
         }
     }
 
-    /**
-     * Called when the companion app goes to background so standalone widget rendering
-     * takes over immediately without waiting for EXTERNAL_HOLD_MS.
-     */
-    fun onCompanionAppPaused(context: Context) {
-        val appCtx = context.applicationContext
-        if (!cachedHasWidgets) {
-            cachedHasWidgets = activeWidgetIds(appCtx).isNotEmpty()
-        }
-        if (!cachedHasWidgets || !liveEnabled) return
-        lastExternalPublishMs = 0L
-        synchronized(lock) {
-            if (running && isScreenInteractive(appCtx)) {
-                workerHandler?.removeCallbacks(tickRunnable)
-                workerHandler?.post(tickRunnable)
-            }
-        }
+    fun hasActiveWidgets(context: Context): Boolean {
+        val ids = activeWidgetIds(context.applicationContext)
+        cachedHasWidgets = ids.isNotEmpty()
+        lastWidgetCheckMs = SystemClock.uptimeMillis()
+        return cachedHasWidgets
     }
 
     fun isLiveEnabled(context: Context): Boolean {
@@ -167,7 +160,6 @@ object DoomLiveWidgetController {
         val live = isLiveEnabled(appCtx)
         synchronized(lock) {
             appContextRef = appCtx
-            needsFullBind = true
             ensureWorkerLocked()
             registerScreenReceiverLocked(appCtx)
             updateTargetDimensionsLocked(appCtx, ids)
@@ -177,14 +169,36 @@ object DoomLiveWidgetController {
             if (renderImmediately) {
                 h.post {
                     try {
-                        renderStandaloneStep(appCtx, activeWidgetIds(appCtx), forceFullBind = true)
+                        renderStandaloneStep(appCtx, activeWidgetIds(appCtx))
                     } catch (t: Throwable) {
-                        Log.e(TAG, "Immediate widget render failed", t)
+                        Log.w(TAG, "Immediate widget render failed: ${t.message}")
                     }
                 }
             }
             if (live && isScreenInteractive(appCtx)) {
                 h.postDelayed(tickRunnable, STANDALONE_INTERVAL_MS)
+            }
+        }
+        DoomWidgetLiveService.sync(appCtx)
+    }
+
+    /**
+     * Called when the companion app goes to background so standalone widget rendering
+     * and the keep-alive service take over immediately with zero handoff stutter.
+     */
+    fun onCompanionAppPaused(context: Context) {
+        val appCtx = context.applicationContext
+        if (!hasActiveWidgets(appCtx) || !isLiveEnabled(appCtx)) return
+        lastExternalPublishMs = 0L
+        DoomWidgetLiveService.sync(appCtx)
+        synchronized(lock) {
+            appContextRef = appCtx
+            ensureWorkerLocked()
+            registerScreenReceiverLocked(appCtx)
+            running = true
+            if (isScreenInteractive(appCtx)) {
+                workerHandler?.removeCallbacks(tickRunnable)
+                workerHandler?.post(tickRunnable)
             }
         }
     }
@@ -198,7 +212,6 @@ object DoomLiveWidgetController {
 
         synchronized(lock) {
             appContextRef = appCtx
-            needsFullBind = true
             ensureWorkerLocked()
             val h = workerHandler ?: return
             h.removeCallbacks(tickRunnable)
@@ -209,9 +222,9 @@ object DoomLiveWidgetController {
                     return@post
                 }
                 try {
-                    renderStandaloneStep(appCtx, ids, forceFullBind = true)
+                    renderStandaloneStep(appCtx, ids)
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Toggle live render failed", t)
+                    Log.w(TAG, "Toggle live render failed: ${t.message}")
                 }
                 if (next && isScreenInteractive(appCtx)) {
                     running = true
@@ -219,13 +232,13 @@ object DoomLiveWidgetController {
                 }
             }
         }
+        DoomWidgetLiveService.sync(appCtx)
     }
 
     fun advanceMission(context: Context) {
         val appCtx = context.applicationContext
         synchronized(lock) {
             appContextRef = appCtx
-            needsFullBind = true
             ensureWorkerLocked()
             val h = workerHandler ?: return
             h.post {
@@ -236,12 +249,13 @@ object DoomLiveWidgetController {
                     val total = DoomMissionCatalog.missions.size.coerceAtLeast(1)
                     lastMissionIdx = (lastMissionIdx + 1) % total
                     sim.selectMission(lastMissionIdx)
-                    renderStandaloneStep(appCtx, ids, forceFullBind = true)
+                    renderStandaloneStep(appCtx, ids)
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Widget map advance failed", t)
+                    Log.w(TAG, "Widget map advance failed: ${t.message}")
                 }
             }
         }
+        DoomWidgetLiveService.sync(appCtx)
     }
 
     fun onOptionsChanged(context: Context) {
@@ -250,38 +264,41 @@ object DoomLiveWidgetController {
             val ids = activeWidgetIds(appCtx)
             if (ids.isEmpty()) return
             appContextRef = appCtx
-            needsFullBind = true
             ensureWorkerLocked()
             updateTargetDimensionsLocked(appCtx, ids)
             workerHandler?.post {
                 try {
-                    renderStandaloneStep(appCtx, activeWidgetIds(appCtx), forceFullBind = true)
+                    renderStandaloneStep(appCtx, activeWidgetIds(appCtx))
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Widget resize render failed", t)
+                    Log.w(TAG, "Widget resize render failed: ${t.message}")
                 }
             }
         }
+        DoomWidgetLiveService.sync(appCtx)
     }
 
     fun stopAll(context: Context) {
+        val appCtx = context.applicationContext
         synchronized(lock) {
             cachedHasWidgets = false
-            needsFullBind = true
-            unregisterScreenReceiverLocked(context.applicationContext)
+            unregisterScreenReceiverLocked(appCtx)
             stopLoopLocked()
             standaloneAi?.close()
             standaloneAi = null
             standaloneSim?.close()
             standaloneSim = null
-            reusableBitmap?.let { if (!it.isRecycled) it.recycle() }
-            reusableBitmap = null
+            for (i in bitmapRing.indices) {
+                bitmapRing[i]?.let { if (!it.isRecycled) it.recycle() }
+                bitmapRing[i] = null
+            }
         }
+        DoomWidgetLiveService.sync(appCtx)
     }
 
     /**
      * Called by DoomPreviewViewModel or DoomWallpaperService after rendering a frame.
-     * Throttled, allocation-free, and offloaded to a background worker so it never lags
-     * the live wallpaper or Android launcher.
+     * Throttled, double-buffered, and offloaded to the widget worker thread so it never
+     * blocks the companion app or live wallpaper.
      */
     fun publishSharedFrame(context: Context, frame: DoomEngineSimulator.FrameData) {
         val now = SystemClock.uptimeMillis()
@@ -308,7 +325,6 @@ object DoomLiveWidgetController {
         val weapon = frame.activeWeaponLabel
 
         synchronized(lock) {
-            // Skip if the background worker is still encoding the previous frame
             if (mirrorBusy) return
             if (mirrorStagingPixels.size < needed) {
                 mirrorStagingPixels = IntArray(needed)
@@ -343,11 +359,10 @@ object DoomLiveWidgetController {
                         health = hp,
                         ammo = ammo,
                         kills = kills,
-                        weaponLabel = weapon,
-                        forceFullBind = needsFullBind
+                        weaponLabel = weapon
                     )
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Shared frame push failed", t)
+                    Log.w(TAG, "Shared frame push failed: ${t.message}")
                 } finally {
                     synchronized(lock) {
                         mirrorBusy = false
@@ -359,8 +374,7 @@ object DoomLiveWidgetController {
 
     private fun renderStandaloneStep(
         context: Context,
-        ids: IntArray,
-        forceFullBind: Boolean
+        ids: IntArray
     ) {
         if (ids.isEmpty()) return
         val sim = getOrCreateSimulator(context)
@@ -402,8 +416,7 @@ object DoomLiveWidgetController {
             health = finalFrame.health,
             ammo = finalFrame.ammo,
             kills = finalFrame.kills,
-            weaponLabel = finalFrame.activeWeaponLabel,
-            forceFullBind = forceFullBind
+            weaponLabel = finalFrame.activeWeaponLabel
         )
     }
 
@@ -418,93 +431,75 @@ object DoomLiveWidgetController {
         health: Int,
         ammo: Int,
         kills: Int,
-        weaponLabel: String,
-        forceFullBind: Boolean
+        weaponLabel: String
     ) {
         if (srcW <= 0 || srcH <= 0 || srcPixels.size < srcW * srcH) return
-        val outW = targetW.coerceIn(144, 260)
-        val outH = targetH.coerceIn(96, 200)
+        val outW = targetW.coerceIn(144, 240)
+        val outH = targetH.coerceIn(96, 184)
         val bitmap = buildCompactBitmap(srcPixels, srcW, srcH, outW, outH)
 
         val isLive = liveEnabled
-        val doFullBind = forceFullBind || (partialTickCounter % FULL_BIND_REFRESH_INTERVAL == 0)
-        partialTickCounter++
-        if (doFullBind) {
-            needsFullBind = false
-        }
-
-        val titleStr = "$missionCode • ${missionTitle.uppercase()}"
-        val statsStr = "HP $health% • AMMO $ammo • KILLS $kills"
-
         val views = RemoteViews(context.packageName, R.layout.widget_doom_live)
         views.setImageViewBitmap(R.id.widget_viewport_image, bitmap)
+        views.setTextViewText(R.id.widget_mission_title, "$missionCode • ${missionTitle.uppercase()}")
+        views.setTextViewText(R.id.widget_stats_text, "HP $health% • AMMO $ammo • KILLS $kills")
+        views.setTextViewText(R.id.widget_weapon_badge, weaponLabel)
 
-        // Only bind TextViews on full bind or when values actually change to avoid launcher relayout lag
-        if (doFullBind || titleStr != lastBoundMissionTitle) {
-            views.setTextViewText(R.id.widget_mission_title, titleStr)
-            lastBoundMissionTitle = titleStr
-        }
-        if (doFullBind || statsStr != lastBoundStats) {
-            views.setTextViewText(R.id.widget_stats_text, statsStr)
-            lastBoundStats = statsStr
-        }
-        if (doFullBind || weaponLabel != lastBoundWeapon) {
-            views.setTextViewText(R.id.widget_weapon_badge, weaponLabel)
-            lastBoundWeapon = weaponLabel
+        if (isLive) {
+            views.setTextViewText(R.id.widget_live_badge, context.getString(R.string.widget_status_live))
+            views.setTextColor(R.id.widget_live_badge, Color.parseColor("#FF39FF6E"))
+            views.setImageViewResource(R.id.widget_btn_toggle_live, R.drawable.ic_widget_pause)
+        } else {
+            views.setTextViewText(R.id.widget_live_badge, context.getString(R.string.widget_status_paused))
+            views.setTextColor(R.id.widget_live_badge, Color.parseColor("#FFFFB300"))
+            views.setImageViewResource(R.id.widget_btn_toggle_live, R.drawable.ic_widget_play)
         }
 
+        ensurePendingIntents(context)
+        cachedOpenPi?.let { views.setOnClickPendingIntent(R.id.widget_viewport_image, it) }
+        cachedTogglePi?.let { views.setOnClickPendingIntent(R.id.widget_btn_toggle_live, it) }
+        cachedNextPi?.let { views.setOnClickPendingIntent(R.id.widget_btn_next_map, it) }
+
+        // Always use updateAppWidget() so system_server replaces RemoteViews cleanly
+        // (avoids partiallyUpdateAppWidget mBitmapCache accumulation/freeze while
+        // AppWidgetHostView still reuses the existing View tree via reapply()).
         val mgr = AppWidgetManager.getInstance(context)
-        if (doFullBind) {
-            if (isLive) {
-                views.setTextViewText(R.id.widget_live_badge, context.getString(R.string.widget_status_live))
-                views.setTextColor(R.id.widget_live_badge, Color.parseColor("#FF39FF6E"))
-                views.setImageViewResource(R.id.widget_btn_toggle_live, R.drawable.ic_widget_pause)
-            } else {
-                views.setTextViewText(R.id.widget_live_badge, context.getString(R.string.widget_status_paused))
-                views.setTextColor(R.id.widget_live_badge, Color.parseColor("#FFFFB300"))
-                views.setImageViewResource(R.id.widget_btn_toggle_live, R.drawable.ic_widget_play)
-            }
+        mgr.updateAppWidget(ids, views)
+    }
 
-            // Tap gameplay viewport to open full companion app
+    private fun ensurePendingIntents(context: Context) {
+        if (cachedOpenPi == null) {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            val openPi = PendingIntent.getActivity(
+            cachedOpenPi = PendingIntent.getActivity(
                 context,
                 1001,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            views.setOnClickPendingIntent(R.id.widget_viewport_image, openPi)
-
-            // Tap Pause/Play button to toggle live streaming
+        }
+        if (cachedTogglePi == null) {
             val toggleIntent = Intent(context, DoomLiveWidgetProvider::class.java).apply {
                 action = DoomLiveWidgetProvider.ACTION_TOGGLE_LIVE
             }
-            val togglePi = PendingIntent.getBroadcast(
+            cachedTogglePi = PendingIntent.getBroadcast(
                 context,
                 1002,
                 toggleIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            views.setOnClickPendingIntent(R.id.widget_btn_toggle_live, togglePi)
-
-            // Tap Next Map button to jump AI to next mission
+        }
+        if (cachedNextPi == null) {
             val nextIntent = Intent(context, DoomLiveWidgetProvider::class.java).apply {
                 action = DoomLiveWidgetProvider.ACTION_NEXT_MAP
             }
-            val nextPi = PendingIntent.getBroadcast(
+            cachedNextPi = PendingIntent.getBroadcast(
                 context,
                 1003,
                 nextIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            views.setOnClickPendingIntent(R.id.widget_btn_next_map, nextPi)
-
-            mgr.updateAppWidget(ids, views)
-        } else {
-            // Partial update skips full view hierarchy re-inflation on the launcher main thread
-            mgr.partiallyUpdateAppWidget(ids, views)
         }
     }
 
@@ -557,11 +552,14 @@ object DoomLiveWidgetController {
             finalH = dstH
         }
 
-        var bmp = reusableBitmap
+        // Double-buffer bitmaps so we never overwrite a Bitmap while Binder/Launcher is reading it
+        val slot = bitmapRingIndex
+        bitmapRingIndex = 1 - bitmapRingIndex
+        var bmp = bitmapRing[slot]
         if (bmp == null || bmp.isRecycled || bmp.width != finalW || bmp.height != finalH) {
             bmp?.let { if (!it.isRecycled) it.recycle() }
             bmp = Bitmap.createBitmap(finalW, finalH, Bitmap.Config.RGB_565)
-            reusableBitmap = bmp
+            bitmapRing[slot] = bmp
         }
         bmp.setPixels(pixelsToUse, 0, finalW, 0, 0, finalW, finalH)
         return bmp
@@ -593,23 +591,23 @@ object DoomLiveWidgetController {
         }
         var h = sqrt(MAX_WIDGET_PIXELS / bestAspect)
         var w = h * bestAspect
-        if (w > 260.0) {
-            val s = 260.0 / w
+        if (w > 240.0) {
+            val s = 240.0 / w
             w *= s
             h *= s
         }
-        if (h > 200.0) {
-            val s = 200.0 / h
+        if (h > 184.0) {
+            val s = 184.0 / h
             w *= s
             h *= s
         }
-        if (w < 160.0) {
-            val s = 160.0 / w
+        if (w < 152.0) {
+            val s = 152.0 / w
             w *= s
             h *= s
         }
-        targetW = ((w.roundToInt().coerceIn(144, 260) + 1) / 2) * 2
-        targetH = ((h.roundToInt().coerceIn(96, 200) + 1) / 2) * 2
+        targetW = ((w.roundToInt().coerceIn(144, 240) + 1) / 2) * 2
+        targetH = ((h.roundToInt().coerceIn(96, 184) + 1) / 2) * 2
     }
 
     private fun getOrCreateSimulator(context: Context): DoomEngineSimulator {
@@ -663,7 +661,8 @@ object DoomLiveWidgetController {
                             workerHandler?.removeCallbacks(tickRunnable)
                         }
                     }
-                    Intent.ACTION_SCREEN_ON -> {
+                    Intent.ACTION_SCREEN_ON,
+                    Intent.ACTION_USER_PRESENT -> {
                         ensureRunning(ctx, renderImmediately = true)
                     }
                 }
@@ -672,6 +671,7 @@ object DoomLiveWidgetController {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
