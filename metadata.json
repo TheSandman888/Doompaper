@@ -1,0 +1,6 @@
+{
+  "name": "Doompaper",
+  "description": "Autonomous AI playing retro first-person shooter campaigns live on your Android home screen via a live wallpaper, widget, and interactive preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
