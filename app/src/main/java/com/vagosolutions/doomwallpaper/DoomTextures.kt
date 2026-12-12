@@ -232,7 +232,7 @@ object DoomTextures {
     }
 
     /**
-     * Bilinear hardware-style texel sampling across arbitrary width/height repeating or clamped textures.
+     * Fast integer fixed-point bilinear texel sampling with power-of-2 bitmask fast paths.
      */
     fun sampleBilinear(
         pixels: IntArray,
@@ -247,50 +247,66 @@ object DoomTextures {
         val fy = vCoord - 0.5
         val ix0 = floor(fx).toInt()
         val iy0 = floor(fy).toInt()
-        val tx = (fx - ix0).toFloat()
-        val ty = (fy - iy0).toFloat()
+        val tx = ((fx - ix0) * 256.0).toInt().coerceIn(0, 256)
+        val ty = ((fy - iy0) * 256.0).toInt().coerceIn(0, 256)
         val x0: Int
         val x1: Int
         if (clampU) {
             x0 = ix0.coerceIn(0, w - 1)
             x1 = (ix0 + 1).coerceIn(0, w - 1)
+        } else if ((w and (w - 1)) == 0) {
+            val mask = w - 1
+            x0 = ix0 and mask
+            x1 = (ix0 + 1) and mask
         } else {
-            x0 = ((ix0 % w) + w) % w
-            x1 = (x0 + 1) % w
+            val m = ix0 % w
+            x0 = if (m < 0) m + w else m
+            x1 = if (x0 + 1 >= w) 0 else x0 + 1
         }
         val y0: Int
         val y1: Int
         if (clampV) {
             y0 = iy0.coerceIn(0, h - 1)
             y1 = (iy0 + 1).coerceIn(0, h - 1)
+        } else if ((h and (h - 1)) == 0) {
+            val mask = h - 1
+            y0 = iy0 and mask
+            y1 = (iy0 + 1) and mask
         } else {
-            y0 = ((iy0 % h) + h) % h
-            y1 = (y0 + 1) % h
+            val m = iy0 % h
+            y0 = if (m < 0) m + h else m
+            y1 = if (y0 + 1 >= h) 0 else y0 + 1
         }
 
-        val c00 = pixels[y0 * w + x0]
-        val c10 = pixels[y0 * w + x1]
-        val c01 = pixels[y1 * w + x0]
-        val c11 = pixels[y1 * w + x1]
+        val row0 = y0 * w
+        val row1 = y1 * w
+        val c00 = pixels[row0 + x0]
+        val c10 = pixels[row0 + x1]
+        val c01 = pixels[row1 + x0]
+        val c11 = pixels[row1 + x1]
 
-        val w00 = (1f - tx) * (1f - ty)
-        val w10 = tx * (1f - ty)
-        val w01 = (1f - tx) * ty
-        val w11 = tx * ty
+        val itx = 256 - tx
+        val ity = 256 - ty
 
-        val r = (((c00 ushr 16) and 0xFF) * w00 + ((c10 ushr 16) and 0xFF) * w10 +
-            ((c01 ushr 16) and 0xFF) * w01 + ((c11 ushr 16) and 0xFF) * w11).toInt()
-        val g = (((c00 ushr 8) and 0xFF) * w00 + ((c10 ushr 8) and 0xFF) * w10 +
-            ((c01 ushr 8) and 0xFF) * w01 + ((c11 ushr 8) and 0xFF) * w11).toInt()
-        val b = ((c00 and 0xFF) * w00 + (c10 and 0xFF) * w10 +
-            (c01 and 0xFF) * w01 + (c11 and 0xFF) * w11).toInt()
+        // Horizontal lerp in 8-bit fixed point, then vertical lerp
+        val r0 = (((c00 ushr 16) and 0xFF) * itx + ((c10 ushr 16) and 0xFF) * tx) ushr 8
+        val r1 = (((c01 ushr 16) and 0xFF) * itx + ((c11 ushr 16) and 0xFF) * tx) ushr 8
+        val r = (r0 * ity + r1 * ty) ushr 8
 
-        return (0xFF shl 24) or (r.coerceIn(0, 255) shl 16) or (g.coerceIn(0, 255) shl 8) or b.coerceIn(0, 255)
+        val g0 = (((c00 ushr 8) and 0xFF) * itx + ((c10 ushr 8) and 0xFF) * tx) ushr 8
+        val g1 = (((c01 ushr 8) and 0xFF) * itx + ((c11 ushr 8) and 0xFF) * tx) ushr 8
+        val g = (g0 * ity + g1 * ty) ushr 8
+
+        val b0 = ((c00 and 0xFF) * itx + (c10 and 0xFF) * tx) ushr 8
+        val b1 = ((c01 and 0xFF) * itx + (c11 and 0xFF) * tx) ushr 8
+        val b = (b0 * ity + b1 * ty) ushr 8
+
+        return -0x1000000 or (r shl 16) or (g shl 8) or b
     }
 
     /**
-     * GZDoom 32-bit true-color fragment shading: smooth lighting + colored GLDEFS dynamic lights
-     * + brightmap emissive preservation + exponential distance atmospheric fog.
+     * Fast integer true-color fragment shading: smooth lighting + colored dynamic lights
+     * + brightmap emissive preservation + distance atmospheric fog.
      */
     fun shadeGZDoom(
         argb: Int,
@@ -308,34 +324,58 @@ object DoomTextures {
         val sg = (argb ushr 8) and 0xFF
         val sb = argb and 0xFF
 
-        val lr = if (isEmissive) 1.04f else (baseLight + dynR).coerceIn(0.06f, 1.55f)
-        val lg = if (isEmissive) 1.04f else (baseLight + dynG).coerceIn(0.06f, 1.55f)
-        val lb = if (isEmissive) 1.04f else (baseLight + dynB).coerceIn(0.06f, 1.55f)
-
-        var r = (sr * lr + dynR * 26f).toInt().coerceIn(0, 255)
-        var g = (sg * lg + dynG * 26f).toInt().coerceIn(0, 255)
-        var b = (sb * lb + dynB * 26f).toInt().coerceIn(0, 255)
-
-        if (fogFactor > 0.005f && !isEmissive) {
-            val invFog = 1f - fogFactor
-            r = (r * invFog + fogR * fogFactor).toInt().coerceIn(0, 255)
-            g = (g * invFog + fogG * fogFactor).toInt().coerceIn(0, 255)
-            b = (b * invFog + fogB * fogFactor).toInt().coerceIn(0, 255)
+        if (isEmissive) {
+            val r = ((sr * 266) ushr 8).coerceAtMost(255)
+            val g = ((sg * 266) ushr 8).coerceAtMost(255)
+            val b = ((sb * 266) ushr 8).coerceAtMost(255)
+            return -0x1000000 or (r shl 16) or (g shl 8) or b
         }
-        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+        // Ultra-fast path when no dynamic lights or fog apply (most indoor foreground pixels)
+        if (dynR == 0f && dynG == 0f && dynB == 0f && fogFactor <= 0.005f) {
+            val l = (baseLight * 256f).toInt().coerceIn(15, 396)
+            var r = (sr * l) ushr 8
+            var g = (sg * l) ushr 8
+            var b = (sb * l) ushr 8
+            if (r > 255) r = 255
+            if (g > 255) g = 255
+            if (b > 255) b = 255
+            return -0x1000000 or (r shl 16) or (g shl 8) or b
+        }
+
+        val lr = ((baseLight + dynR) * 256f).toInt().coerceIn(15, 396)
+        val lg = ((baseLight + dynG) * 256f).toInt().coerceIn(15, 396)
+        val lb = ((baseLight + dynB) * 256f).toInt().coerceIn(15, 396)
+
+        var r = ((sr * lr) ushr 8) + (dynR * 26f).toInt()
+        var g = ((sg * lg) ushr 8) + (dynG * 26f).toInt()
+        var b = ((sb * lb) ushr 8) + (dynB * 26f).toInt()
+        if (r > 255) r = 255 else if (r < 0) r = 0
+        if (g > 255) g = 255 else if (g < 0) g = 0
+        if (b > 255) b = 255 else if (b < 0) b = 0
+
+        if (fogFactor > 0.005f) {
+            val fogI = (fogFactor * 256f).toInt().coerceIn(0, 256)
+            val invFogI = 256 - fogI
+            r = (r * invFogI + fogR * fogI) ushr 8
+            g = (g * invFogI + fogG * fogI) ushr 8
+            b = (b * invFogI + fogB * fogI) ushr 8
+        }
+        return -0x1000000 or (r shl 16) or (g shl 8) or b
     }
 
     /**
-     * Quantized 32-band DOOM COLORMAP light falloff that pushes shadows toward gritty charcoal/brown
-     * rather than linear fade, creating classic 1993 high-contrast depth.
+     * Quantized 32-band classic COLORMAP light falloff using fast integer math.
      */
     fun applyColormap(argb: Int, lightFactor: Float): Int {
         val band = (lightFactor * 31f).toInt().coerceIn(2, 31)
-        val q = band / 31f
-        val r = (((argb ushr 16) and 0xFF) * q).toInt().coerceIn(0, 255)
-        val g = (((argb ushr 8) and 0xFF) * (q * 0.96f)).toInt().coerceIn(0, 255)
-        val b = ((argb and 0xFF) * (q * 0.93f)).toInt().coerceIn(0, 255)
-        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        val qr = (band * 256) / 31
+        val qg = (band * 246) / 31
+        val qb = (band * 238) / 31
+        val r = (((argb ushr 16) and 0xFF) * qr) ushr 8
+        val g = (((argb ushr 8) and 0xFF) * qg) ushr 8
+        val b = ((argb and 0xFF) * qb) ushr 8
+        return -0x1000000 or (r shl 16) or (g shl 8) or b
     }
 
     private fun hashNoise(x: Int, y: Int, seed: Int): Int {

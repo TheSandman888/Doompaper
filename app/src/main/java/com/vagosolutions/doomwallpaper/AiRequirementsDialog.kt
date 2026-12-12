@@ -310,10 +310,10 @@ fun AiRequirementsDialog(
                     RequirementSectionCard(
                         icon = Icons.Default.Memory,
                         iconTint = HellfireCrimson,
-                        title = "3. AI Policy, Vision & Player Arsenal",
+                        title = "3. Automatic 1.3M AI & Hardware Acceleration",
                         statusText = uiState.delegateName,
                         statusColor = PhosphorGreen,
-                        body = "Runs Doompaper's onboard neural vision policy on a 40×25 depth tensor + ASCII frame feed combined with tactical looting (weapons, powerups, armor, medikits, ammo), smart weapon switching (${uiState.activeWeaponLabel}), projectile dodging, and barrel chain-kills."
+                        body = "Automatically runs the bundled 1.3M MultiVec neural model on your device's hardware NPU first (auto-failing over to FP16 GPU or CPU with zero setup), seamlessly fused with the 6-layer NavMesh, tactical looting, smart weapon switching (${uiState.activeWeaponLabel}), projectile dodging, and barrel chain-kills."
                     )
 
                     // 4. Hands-Free Campaign Auto-Start

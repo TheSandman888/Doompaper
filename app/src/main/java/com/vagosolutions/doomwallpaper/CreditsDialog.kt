@@ -135,10 +135,10 @@ fun CreditsDialog(
                         CreditSectionCard(
                             icon = Icons.Default.Memory,
                             iconTint = EmberAmber,
-                            title = "VAGO Solutions (MultiVec AI)",
-                            badge = "ATTRIBUTION",
+                            title = "VAGO Solutions (MultiVec 1.3M)",
+                            badge = "Apache-2.0",
                             badgeColor = EmberAmber,
-                            body = "Credit to VAGO Solutions for the original 40×25 depth-tensor + ASCII MultiVec AI architecture concept and character tokenizer format (tokenizer.json) supported by the optional LiteRT inference engine."
+                            body = "Includes the 1.3M-parameter MultiVec ModernBERT-Hash action-classification model weights (converted to LiteRT format) and 75-token character tokenizer by VAGO Solutions (huggingface.co/VAGOsolutions/SauerkrautLM-Doom-MultiVec-1.3M), licensed under the Apache License, Version 2.0."
                         )
 
                         CreditSectionCard(

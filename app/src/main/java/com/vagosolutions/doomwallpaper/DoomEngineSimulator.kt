@@ -2,6 +2,9 @@ package com.vagosolutions.doomwallpaper
 
 import android.content.Context
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -57,7 +60,11 @@ class DoomEngineSimulator(
         val hasCombatTarget: Boolean = false,
         val combatTargetDist: Float = 99f,
         val activeWeaponLabel: String = "PISTOL",
-        val navDiagnostics: DoomNavMesh.NavMeshDiagnostics = DoomNavMesh.NavMeshDiagnostics()
+        val navDiagnostics: DoomNavMesh.NavMeshDiagnostics = DoomNavMesh.NavMeshDiagnostics(),
+        val damageFlashStrength: Float = 0f,
+        val pickupFlashStrength: Float = 0f,
+        val overdrivePulse: Float = 0f,
+        val viewportHeightRatio: Float = 1f
     )
 
     private enum class WeaponType(
@@ -155,20 +162,33 @@ class DoomEngineSimulator(
         val b: Int
     )
 
-    private var internalW = 384
-    private var internalH = 240
-    private var hudH = 32
+    private var internalW = 288
+    private var internalH = 180
+    private var hudH = 26
     private var viewH = internalH - hudH
-    private var outputW = internalW * 2
-    private var outputH = internalH * 2
+    private var outputW = internalW
+    private var outputH = internalH
     private var focalPx = computeFocalPx(internalW, viewH)
 
-    private var pixelBuffer = IntArray(outputW * outputH)
     private var internalPixels = IntArray(internalW * internalH)
     private var zBuffer = FloatArray(internalW)
     private var depthInternal = FloatArray(internalW * internalH)
     private val depthBuffer = FloatArray(GRID_W * GRID_H)
     private val asciiChars = CharArray(GRID_W * GRID_H)
+    private val dynRgbScratch = FloatArray(3)
+    private val weaponDynScratch = FloatArray(3)
+    private val asciiBuilder = StringBuilder(GRID_H * (GRID_W + 1))
+
+    // Multi-core column raycasting pool (calling thread + up to 2 daemon workers = 3 parallel stripes)
+    private val raycastStripeCount = Runtime.getRuntime().availableProcessors().coerceIn(1, 3)
+    private val raycastDynRgb = Array(raycastStripeCount) { FloatArray(3) }
+    private val raycastPool: ExecutorService? = if (raycastStripeCount > 1) {
+        Executors.newFixedThreadPool(raycastStripeCount - 1) { r ->
+            Thread(r, "DoomRaycastWorker").apply { isDaemon = true }
+        }
+    } else {
+        null
+    }
 
     private var mapW = 24
     private var mapH = 24
@@ -262,29 +282,26 @@ class DoomEngineSimulator(
     }
 
     /**
-     * Dynamically adapts the internal raycaster resolution and output buffer dimensions
-     * to match the target surface/container aspect ratio (portrait or landscape) with
-     * square pixels and zero letterboxing.
+     * Dynamically adapts the internal raycaster resolution to match the target surface/container
+     * aspect ratio (portrait or landscape) within a fast CPU pixel budget so live wallpaper and
+     * home screen widgets stay fluid on high-DPI phones with zero letterboxing.
      */
     @Synchronized
-    fun setViewportSize(targetWidth: Int, targetHeight: Int) {
+    fun setViewportSize(targetWidth: Int, targetHeight: Int, maxPixels: Int = 52_000) {
         if (targetWidth <= 0 || targetHeight <= 0) return
-        val aspect = targetWidth.toDouble() / targetHeight.toDouble()
+        val aspect = (targetWidth.toDouble() / targetHeight.toDouble()).coerceIn(0.38, 2.6)
+        val budget = maxPixels.coerceIn(18_000, 96_000)
 
-        val newInternalW: Int
-        val newInternalH: Int
-        if (aspect >= 1.0) {
-            newInternalH = 240
-            newInternalW = (newInternalH * aspect).roundToInt().coerceIn(220, 560)
-        } else {
-            newInternalW = 240
-            newInternalH = (newInternalW / aspect).roundToInt().coerceIn(220, 560)
-        }
+        val idealH = sqrt(budget / aspect).roundToInt()
+        val idealW = (idealH * aspect).roundToInt()
+
+        val newInternalW = ((idealW.coerceIn(136, 360) + 1) / 2) * 2
+        val newInternalH = ((idealH.coerceIn(120, 360) + 1) / 2) * 2
 
         val newHudH = if (aspect >= 1.0) {
-            (newInternalH * 0.135).roundToInt().coerceIn(28, 42)
+            (newInternalH * 0.145).roundToInt().coerceIn(22, 34)
         } else {
-            (newInternalW * 0.145).roundToInt().coerceIn(30, 44)
+            (newInternalW * 0.165).roundToInt().coerceIn(24, 34)
         }
 
         if (newInternalW == internalW && newInternalH == internalH && newHudH == hudH) return
@@ -292,12 +309,11 @@ class DoomEngineSimulator(
         internalW = newInternalW
         internalH = newInternalH
         hudH = newHudH
-        viewH = (internalH - hudH).coerceAtLeast(100)
-        outputW = internalW * 2
-        outputH = internalH * 2
+        viewH = (internalH - hudH).coerceAtLeast(88)
+        outputW = internalW
+        outputH = internalH
         focalPx = computeFocalPx(internalW, viewH)
 
-        pixelBuffer = IntArray(outputW * outputH)
         internalPixels = IntArray(internalW * internalH)
         zBuffer = FloatArray(internalW)
         depthInternal = FloatArray(internalW * internalH)
@@ -492,18 +508,39 @@ class DoomEngineSimulator(
         return navMesh.buildOverlaySnapshot(playerX, playerY, navGoalX, navGoalY)
     }
 
+    /**
+     * Advances simulation physics & AI navigation by one tick without raycasting pixels.
+     * Used by the standalone home-screen widget to step multiple gameplay ticks per visible frame
+     * at a fraction of the CPU cost.
+     */
     @Synchronized
-    fun nextFrame(): FrameData {
+    fun stepSimulationOnly(): FrameData {
+        if (loadedAssetRevision != DoomTextures.assetRevision) {
+            loadMission(0, resetTotals = true)
+        }
+        tickCount++
+        updateSimulation()
+        return buildFrameMetadata()
+    }
+
+    @Synchronized
+    fun nextFrame(gpuPostProcess: Boolean = false): FrameData {
         if (loadedAssetRevision != DoomTextures.assetRevision) {
             // Auto-start cleanly at Map 1 whenever a new WAD campaign is loaded
             loadMission(0, resetTotals = true)
         }
         tickCount++
         updateSimulation()
-        renderFrame()
+        renderFrame(gpuPostProcess)
         downsampleDepthAndAscii()
-        upscaleToOutput()
+        return buildFrameMetadata()
+    }
 
+    fun close() {
+        runCatching { raycastPool?.shutdownNow() }
+    }
+
+    private fun buildFrameMetadata(): FrameData {
         val mission = DoomMissionCatalog.missions[currentMissionIdx]
         val keysDone = keycards.count { it.collected }
         val keysTotal = keycards.size
@@ -546,7 +583,7 @@ class DoomEngineSimulator(
         val rightWall = if (rightCount > 0) rightSum / rightCount else 8.0f
 
         return FrameData(
-            argbPixels = pixelBuffer,
+            argbPixels = internalPixels,
             width = outputW,
             height = outputH,
             depthBuffer = depthBuffer,
@@ -576,7 +613,11 @@ class DoomEngineSimulator(
             hasCombatTarget = activeHasCombatTarget,
             combatTargetDist = activeCombatTargetDist,
             activeWeaponLabel = activeWeapon.label,
-            navDiagnostics = navMesh.diagnostics
+            navDiagnostics = navMesh.diagnostics,
+            damageFlashStrength = if (damageFlashTicks > 0) (damageFlashTicks / 6f).coerceIn(0.35f, 1f) else 0f,
+            pickupFlashStrength = if (pickupFlashTicks > 0) (pickupFlashTicks / 10f).coerceIn(0f, 1f) else 0f,
+            overdrivePulse = if (overdriveTicks > 0) (0.55f + 0.35f * sin(tickCount * 0.25).toFloat()).coerceIn(0.2f, 1f) else 0f,
+            viewportHeightRatio = viewH.toFloat() / internalH.coerceAtLeast(1)
         )
     }
 
@@ -965,11 +1006,17 @@ class DoomEngineSimulator(
             glanceTarget = 0.0
         }
 
-        // Single unified smooth S-curve mouse-like yaw controller
+        // Single unified smooth S-curve mouse-like yaw controller incorporating automatic 1.3M SLM steering
+        val slmYawNudge = when {
+            nudge.nudgeActive || waitingAtDoor -> 0.0
+            actionTurnLeft && !actionTurnRight -> -0.14
+            actionTurnRight && !actionTurnLeft -> 0.14
+            else -> 0.0
+        }
         val desiredYaw = when {
             nudge.nudgeActive && nudge.desiredEscapeYaw != null -> nudge.desiredEscapeYaw
-            engageCombat && combatTarget != null -> atan2(combatTarget.y - playerY, combatTarget.x - playerX)
-            else -> normalizeAngle(navYaw + glanceOffset)
+            engageCombat && combatTarget != null -> normalizeAngle(atan2(combatTarget.y - playerY, combatTarget.x - playerX) + slmYawNudge * 0.45)
+            else -> normalizeAngle(navYaw + glanceOffset + slmYawNudge)
         }
         if (nudge.snapYaw) {
             playerAngle = desiredYaw
@@ -1863,7 +1910,7 @@ class DoomEngineSimulator(
         }
     }
 
-    private fun renderFrame() {
+    private fun renderFrame(gpuPostProcess: Boolean = false) {
         val mission = DoomMissionCatalog.missions[currentMissionIdx]
         val gzdoom = DoomRenderSettings.gzdoomEnhanced
         populateDynamicLights(mission, gzdoom)
@@ -1879,9 +1926,190 @@ class DoomEngineSimulator(
         val fogR = if (isHellArena) 28 else 12
         val fogG = if (isHellArena) 10 else 15
         val fogB = if (isHellArena) 10 else 20
-        val dynRgb = FloatArray(3)
 
-        for (x in 0 until internalW) {
+        val pool = raycastPool
+        if (pool != null && !pool.isShutdown && raycastStripeCount > 1 && internalW >= 140) {
+            val stripes = raycastStripeCount
+            val latch = CountDownLatch(stripes - 1)
+            val colsPerStripe = (internalW + stripes - 1) / stripes
+            for (s in 1 until stripes) {
+                val xStart = s * colsPerStripe
+                val xEnd = min(internalW, xStart + colsPerStripe)
+                val stripeRgb = raycastDynRgb[s]
+                pool.execute {
+                    try {
+                        if (xStart < xEnd) {
+                            renderColumnRange(
+                                xStart = xStart,
+                                xEnd = xEnd,
+                                mission = mission,
+                                gzdoom = gzdoom,
+                                halfView = halfView,
+                                halfW = halfW,
+                                eyeZ = eyeZ,
+                                flashBoost = flashBoost,
+                                startCellX = startCellX,
+                                startCellY = startCellY,
+                                fogR = fogR,
+                                fogG = fogG,
+                                fogB = fogB,
+                                dynRgb = stripeRgb
+                            )
+                        }
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            // Calling thread executes stripe 0 concurrently with worker threads
+            renderColumnRange(
+                xStart = 0,
+                xEnd = min(internalW, colsPerStripe),
+                mission = mission,
+                gzdoom = gzdoom,
+                halfView = halfView,
+                halfW = halfW,
+                eyeZ = eyeZ,
+                flashBoost = flashBoost,
+                startCellX = startCellX,
+                startCellY = startCellY,
+                fogR = fogR,
+                fogG = fogG,
+                fogB = fogB,
+                dynRgb = raycastDynRgb[0]
+            )
+            try {
+                latch.await()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        } else {
+            renderColumnRange(
+                xStart = 0,
+                xEnd = internalW,
+                mission = mission,
+                gzdoom = gzdoom,
+                halfView = halfView,
+                halfW = halfW,
+                eyeZ = eyeZ,
+                flashBoost = flashBoost,
+                startCellX = startCellX,
+                startCellY = startCellY,
+                fogR = fogR,
+                fogG = fogG,
+                fogB = fogB,
+                dynRgb = dynRgbScratch
+            )
+        }
+
+        renderPickups(eyeZ, gzdoom)
+        renderKeycards(eyeZ, gzdoom)
+        renderExitBeacon(mission, eyeZ, gzdoom)
+        renderEnemies(eyeZ, gzdoom)
+        renderBarrels(eyeZ, gzdoom)
+        renderProjectilesAndParticles(eyeZ, gzdoom)
+        renderWeapon(gzdoom)
+
+        if (gzdoom) {
+            if (!gpuPostProcess) {
+                applyBloomPass()
+            }
+            renderCrosshair()
+        }
+
+        if (!gpuPostProcess) {
+            if (damageFlashTicks > 0) {
+                for (i in 0 until viewH * internalW) {
+                    val p = internalPixels[i]
+                    val r = min(255, ((p ushr 16) and 0xFF) + 82)
+                    val g = ((p ushr 8) and 0xFF) * 2 / 3
+                    val b = (p and 0xFF) * 2 / 3
+                    internalPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            } else if (pickupFlashTicks > 0) {
+                // Classic DOOM golden item pickup screen flash
+                val boost = pickupFlashTicks * 9
+                for (i in 0 until viewH * internalW) {
+                    val p = internalPixels[i]
+                    val r = min(255, ((p ushr 16) and 0xFF) + boost)
+                    val g = min(255, ((p ushr 8) and 0xFF) + (boost * 3) / 4)
+                    val b = min(255, (p and 0xFF) + boost / 4)
+                    internalPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            } else if (overdriveTicks > 0) {
+                // Subtle Berserk Overdrive warm crimson edge aura
+                val pulse = (14 + (sin(tickCount * 0.25) * 6.0).toInt()).coerceAtLeast(6)
+                for (y in 0 until viewH) {
+                    val edgeY = min(y, viewH - 1 - y)
+                    val rowOff = y * internalW
+                    for (x in 0 until internalW) {
+                        val edgeX = min(x, internalW - 1 - x)
+                        val edge = min(edgeX, edgeY)
+                        if (edge < 14) {
+                            val tint = ((14 - edge) * pulse) / 14
+                            val p = internalPixels[rowOff + x]
+                            val r = min(255, ((p ushr 16) and 0xFF) + tint)
+                            val g = ((p ushr 8) and 0xFF)
+                            val b = (p and 0xFF)
+                            internalPixels[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pickupBannerTicks > 0 && pickupBannerText.isNotEmpty() && levelTransitionTicks == 0) {
+            // Classic DOOM top-left pickup toast
+            val bgW = (pickupBannerText.length * 5 + 8).coerceAtMost(internalW - 8)
+            for (y in 4..13) {
+                if (y >= viewH) break
+                val rowOff = y * internalW
+                for (x in 4 until (4 + bgW).coerceAtMost(internalW)) {
+                    val dst = internalPixels[rowOff + x]
+                    val r = ((dst ushr 16) and 0xFF) / 3
+                    val g = ((dst ushr 8) and 0xFF) / 3
+                    val b = (dst and 0xFF) / 3
+                    internalPixels[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            drawTinyLabel(7, 6, pickupBannerText, 0xFFFFD84A.toInt())
+        }
+
+        if (levelTransitionTicks > 0) {
+            val boxLeft = (internalW * 0.16).toInt()
+            val boxRight = internalW - boxLeft
+            val boxTop = (viewH * 0.34).toInt()
+            val boxBot = (viewH * 0.64).toInt().coerceAtLeast(boxTop + 34)
+            for (y in boxTop..boxBot.coerceAtMost(viewH - 1)) {
+                for (x in boxLeft until boxRight) {
+                    internalPixels[y * internalW + x] = 0xCC160808.toInt()
+                }
+            }
+            val cx = internalW / 2
+            drawTinyLabel((cx - 26).coerceAtLeast(4), boxTop + 8, "${mission.code} CLEAR", 0xFF39FF6E.toInt())
+            drawTinyLabel((cx - 30).coerceAtLeast(4), boxTop + 20, "NEXT MISSION", 0xFFFFB300.toInt())
+        }
+
+        renderStatusBar(mission)
+    }
+
+    private fun renderColumnRange(
+        xStart: Int,
+        xEnd: Int,
+        mission: DoomMission,
+        gzdoom: Boolean,
+        halfView: Double,
+        halfW: Double,
+        eyeZ: Double,
+        flashBoost: Float,
+        startCellX: Int,
+        startCellY: Int,
+        fogR: Int,
+        fogG: Int,
+        fogB: Int,
+        dynRgb: FloatArray
+    ) {
+        for (x in xStart until xEnd) {
             val cameraOffset = (x + 0.5) - halfW
             val relAngle = atan2(cameraOffset, focalPx)
             val rayAngle = playerAngle + relAngle
@@ -1984,7 +2212,7 @@ class DoomEngineSimulator(
                         val tx = floor(uCoord).toInt() and DoomTextures.TEX_MASK
                         val ty = floor(vCoord).toInt() and DoomTextures.TEX_MASK
                         val texIdx = ty * DoomTextures.TEX_SIZE + tx
-                        val texel = if (gzdoom && pDist < 8.5) {
+                        val texel = if (gzdoom && pDist < 4.5) {
                             DoomTextures.sampleBilinear(floorArr, DoomTextures.TEX_SIZE, DoomTextures.TEX_SIZE, uCoord, vCoord)
                         } else {
                             floorArr[texIdx]
@@ -2051,7 +2279,7 @@ class DoomEngineSimulator(
                             val tx = floor(uCoord).toInt() and DoomTextures.TEX_MASK
                             val ty = floor(vCoord).toInt() and DoomTextures.TEX_MASK
                             val texIdx = ty * DoomTextures.TEX_SIZE + tx
-                            val texel = if (gzdoom && pDist < 8.5) {
+                            val texel = if (gzdoom && pDist < 4.5) {
                                 DoomTextures.sampleBilinear(ceilArr, DoomTextures.TEX_SIZE, DoomTextures.TEX_SIZE, uCoord, vCoord)
                             } else {
                                 ceilArr[texIdx]
@@ -2178,9 +2406,14 @@ class DoomEngineSimulator(
                         val texStepV = if (isFramedSingleTile) wallTex.h / exactSpanH else worldZPerPx * texelsPerUnitY
 
                         if (gzdoom) {
-                            dynamicLights.sampleAt(hitWx - rayDirX * 0.05, hitWy - rayDirY * 0.05, cellLights, dynRgb)
+                            if (hasCellLights) {
+                                dynamicLights.sampleAt(hitWx - rayDirX * 0.05, hitWy - rayDirY * 0.05, cellLights, dynRgb)
+                            } else {
+                                dynRgb[0] = 0f; dynRgb[1] = 0f; dynRgb[2] = 0f
+                            }
                         }
                         val fogFactor = if (gzdoom) ((nextPerpDist.toFloat() - 3.5f) / 13.5f).coerceIn(0f, 0.72f) else 0f
+                        val useBilinearWall = gzdoom && texStepV <= 2.1
 
                         for (y in drawStart..drawEnd) {
                             val vNorm = ((y + 0.5) - exactWallTopY) / exactSpanH
@@ -2194,28 +2427,11 @@ class DoomEngineSimulator(
                             }
                             val texV = floor(vCoord).toInt().coerceIn(0, wallTex.h - 1)
                             val texIdx = texV * wallTex.w + texU
-                            val texColor = if (gzdoom) {
-                                if (texStepV > 1.75) {
-                                    val dv = min(texStepV * 0.25, wallTex.h * 0.25)
-                                    val vA = if (isFramedSingleTile) (vCoord - dv).coerceIn(0.0, wallTex.h - 0.001)
-                                    else (((vCoord - dv) % wallTex.h) + wallTex.h) % wallTex.h
-                                    val vB = if (isFramedSingleTile) (vCoord + dv).coerceIn(0.0, wallTex.h - 0.001)
-                                    else (((vCoord + dv) % wallTex.h) + wallTex.h) % wallTex.h
-                                    val cA = DoomTextures.sampleBilinear(
-                                        wallTex.pixels, wallTex.w, wallTex.h, uCoord, vA,
-                                        clampV = isFramedSingleTile, clampU = isFramedSingleTile
-                                    )
-                                    val cB = DoomTextures.sampleBilinear(
-                                        wallTex.pixels, wallTex.w, wallTex.h, uCoord, vB,
-                                        clampV = isFramedSingleTile, clampU = isFramedSingleTile
-                                    )
-                                    blend50(cA, cB)
-                                } else {
-                                    DoomTextures.sampleBilinear(
-                                        wallTex.pixels, wallTex.w, wallTex.h, uCoord, vCoord,
-                                        clampV = isFramedSingleTile, clampU = isFramedSingleTile
-                                    )
-                                }
+                            val texColor = if (useBilinearWall) {
+                                DoomTextures.sampleBilinear(
+                                    wallTex.pixels, wallTex.w, wallTex.h, uCoord, vCoord,
+                                    clampV = isFramedSingleTile, clampU = isFramedSingleTile
+                                )
                             } else {
                                 wallTex.pixels[texIdx]
                             }
@@ -2450,92 +2666,6 @@ class DoomEngineSimulator(
                 }
             }
         }
-
-        renderPickups(eyeZ, gzdoom)
-        renderKeycards(eyeZ, gzdoom)
-        renderExitBeacon(mission, eyeZ, gzdoom)
-        renderEnemies(eyeZ, gzdoom)
-        renderBarrels(eyeZ, gzdoom)
-        renderProjectilesAndParticles(eyeZ, gzdoom)
-        renderWeapon(gzdoom)
-
-        if (gzdoom) {
-            applyBloomPass()
-            renderCrosshair()
-        }
-
-        if (damageFlashTicks > 0) {
-            for (i in 0 until viewH * internalW) {
-                val p = internalPixels[i]
-                val r = min(255, ((p ushr 16) and 0xFF) + 82)
-                val g = ((p ushr 8) and 0xFF) * 2 / 3
-                val b = (p and 0xFF) * 2 / 3
-                internalPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-            }
-        } else if (pickupFlashTicks > 0) {
-            // Classic DOOM golden item pickup screen flash
-            val boost = pickupFlashTicks * 9
-            for (i in 0 until viewH * internalW) {
-                val p = internalPixels[i]
-                val r = min(255, ((p ushr 16) and 0xFF) + boost)
-                val g = min(255, ((p ushr 8) and 0xFF) + (boost * 3) / 4)
-                val b = min(255, (p and 0xFF) + boost / 4)
-                internalPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-            }
-        } else if (overdriveTicks > 0) {
-            // Subtle Berserk Overdrive warm crimson edge aura
-            val pulse = (14 + (sin(tickCount * 0.25) * 6.0).toInt()).coerceAtLeast(6)
-            for (y in 0 until viewH) {
-                val edgeY = min(y, viewH - 1 - y)
-                val rowOff = y * internalW
-                for (x in 0 until internalW) {
-                    val edgeX = min(x, internalW - 1 - x)
-                    val edge = min(edgeX, edgeY)
-                    if (edge < 14) {
-                        val tint = ((14 - edge) * pulse) / 14
-                        val p = internalPixels[rowOff + x]
-                        val r = min(255, ((p ushr 16) and 0xFF) + tint)
-                        val g = ((p ushr 8) and 0xFF)
-                        val b = (p and 0xFF)
-                        internalPixels[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                    }
-                }
-            }
-        }
-
-        if (pickupBannerTicks > 0 && pickupBannerText.isNotEmpty() && levelTransitionTicks == 0) {
-            // Classic DOOM top-left pickup toast
-            val bgW = (pickupBannerText.length * 5 + 8).coerceAtMost(internalW - 8)
-            for (y in 4..13) {
-                if (y >= viewH) break
-                val rowOff = y * internalW
-                for (x in 4 until (4 + bgW).coerceAtMost(internalW)) {
-                    val dst = internalPixels[rowOff + x]
-                    val r = ((dst ushr 16) and 0xFF) / 3
-                    val g = ((dst ushr 8) and 0xFF) / 3
-                    val b = (dst and 0xFF) / 3
-                    internalPixels[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-                }
-            }
-            drawTinyLabel(7, 6, pickupBannerText, 0xFFFFD84A.toInt())
-        }
-
-        if (levelTransitionTicks > 0) {
-            val boxLeft = (internalW * 0.16).toInt()
-            val boxRight = internalW - boxLeft
-            val boxTop = (viewH * 0.34).toInt()
-            val boxBot = (viewH * 0.64).toInt().coerceAtLeast(boxTop + 34)
-            for (y in boxTop..boxBot.coerceAtMost(viewH - 1)) {
-                for (x in boxLeft until boxRight) {
-                    internalPixels[y * internalW + x] = 0xCC160808.toInt()
-                }
-            }
-            val cx = internalW / 2
-            drawTinyLabel((cx - 26).coerceAtLeast(4), boxTop + 8, "${mission.code} CLEAR", 0xFF39FF6E.toInt())
-            drawTinyLabel((cx - 30).coerceAtLeast(4), boxTop + 20, "NEXT MISSION", 0xFFFFB300.toInt())
-        }
-
-        renderStatusBar(mission)
     }
 
     private fun shadeSpriteColor(
@@ -3213,8 +3343,12 @@ class DoomEngineSimulator(
         val weaponW = (weaponH * (weaponBmp.w.toFloat() / weaponBmp.h.toFloat())).toInt().coerceIn(48, (internalW * 0.65).toInt())
         val leftX = internalW / 2 - weaponW / 2 + bobX
         val topY = viewH - weaponH + bobY
-        val pDyn = FloatArray(3)
-        if (gzdoom) dynamicLights.sampleAllAt(playerX, playerY, pDyn)
+        val pDyn = weaponDynScratch
+        if (gzdoom) {
+            dynamicLights.sampleAllAt(playerX, playerY, pDyn)
+        } else {
+            pDyn[0] = 0f; pDyn[1] = 0f; pDyn[2] = 0f
+        }
 
         if (firing) {
             val isPlasma = activeWeapon == WeaponType.PLASMA
@@ -3435,26 +3569,28 @@ class DoomEngineSimulator(
 
     private fun downsampleDepthAndAscii() {
         val ramp = " .:-=+*#%@"
+        val rampMax = ramp.length - 1
+        val maxX = internalW - 1
+        val maxY = internalH - 1
         for (gy in 0 until GRID_H) {
-            val y0 = (gy * internalH) / GRID_H
-            val y1 = (((gy + 1) * internalH) / GRID_H).coerceAtLeast(y0 + 1)
+            val yA = ((gy * 4 + 1) * internalH) / (GRID_H * 4)
+            val yB = (((gy * 4 + 3) * internalH) / (GRID_H * 4)).coerceAtMost(maxY)
+            val rowA = yA.coerceAtMost(maxY) * internalW
+            val rowB = yB * internalW
+            val outRow = gy * GRID_W
             for (gx in 0 until GRID_W) {
-                val x0 = (gx * internalW) / GRID_W
-                val x1 = (((gx + 1) * internalW) / GRID_W).coerceAtLeast(x0 + 1)
-                var sum = 0f
-                var count = 0
-                for (y in y0 until y1) {
-                    val row = y * internalW
-                    for (x in x0 until x1) {
-                        sum += depthInternal[row + x]
-                        count++
-                    }
-                }
-                val avgD = if (count > 0) sum / count else 16f
-                val idx = gy * GRID_W + gx
+                val xA = (((gx * 4 + 1) * internalW) / (GRID_W * 4)).coerceAtMost(maxX)
+                val xB = (((gx * 4 + 3) * internalW) / (GRID_W * 4)).coerceAtMost(maxX)
+                val avgD = (
+                    depthInternal[rowA + xA] +
+                    depthInternal[rowA + xB] +
+                    depthInternal[rowB + xA] +
+                    depthInternal[rowB + xB]
+                ) * 0.25f
+                val idx = outRow + gx
                 depthBuffer[idx] = avgD
                 val norm = (1.0f - (avgD / 16.0f)).coerceIn(0f, 1f)
-                val rampIdx = (norm * (ramp.length - 1)).toInt().coerceIn(0, ramp.length - 1)
+                val rampIdx = (norm * rampMax).toInt().coerceIn(0, rampMax)
                 asciiChars[idx] = ramp[rampIdx]
             }
         }
@@ -3497,32 +3633,14 @@ class DoomEngineSimulator(
     }
 
     private fun buildAsciiString(): String {
-        val sb = StringBuilder(GRID_H * (GRID_W + 1))
+        val sb = asciiBuilder
+        sb.setLength(0)
         for (r in 0 until GRID_H) {
             val start = r * GRID_W
-            for (c in 0 until GRID_W) {
-                sb.append(asciiChars[start + c])
-            }
+            sb.append(asciiChars, start, GRID_W)
             if (r < GRID_H - 1) sb.append('\n')
         }
         return sb.toString()
-    }
-
-    private fun upscaleToOutput() {
-        // Crisp 2x pixel doubling preserves bilinear-filtered wall texel detail, brick mortar, and HUD sharpness
-        for (y in 0 until internalH) {
-            val srcRow = y * internalW
-            val dstRow0 = (y * 2) * outputW
-            val dstRow1 = (y * 2 + 1) * outputW
-            for (x in 0 until internalW) {
-                val p = internalPixels[srcRow + x]
-                val dx = x * 2
-                pixelBuffer[dstRow0 + dx] = p
-                pixelBuffer[dstRow0 + dx + 1] = p
-                pixelBuffer[dstRow1 + dx] = p
-                pixelBuffer[dstRow1 + dx + 1] = p
-            }
-        }
     }
 
     private fun blend50(a: Int, b: Int): Int {

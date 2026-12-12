@@ -51,9 +51,12 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 3. VAGO Solutions — MultiVec 40×25 AI Architecture & Tokenizer Format
+## 3. VAGO Solutions — MultiVec 1.3M Model Weights & Tokenizer (Apache-2.0)
 
-Credit to **VAGO Solutions** for the original `SauerkrautLM-Doom-MultiVec-1.3M` concept, 40×25 depth-tensor + ASCII encoding scheme, and character tokenizer vocabulary (`app/src/main/assets/tokenizer.json`) supported by `ModelInferenceEngine` when an optional LiteRT `.tflite` model is supplied.
+Doompaper bundles the **VAGO Solutions `SauerkrautLM-Doom-MultiVec-1.3M`** 1.3M-parameter ModernBERT-Hash + depth-embedding + attention-pooling model weights converted to LiteRT format (`app/src/main/assets/sauerkraut_doom_model.tflite`) together with its character tokenizer (`app/src/main/assets/tokenizer.json`).
+
+- **Source:** `https://huggingface.co/VAGOsolutions/SauerkrautLM-Doom-MultiVec-1.3M`
+- **License:** Apache License, Version 2.0 (`https://www.apache.org/licenses/LICENSE-2.0`)
 
 ---
 

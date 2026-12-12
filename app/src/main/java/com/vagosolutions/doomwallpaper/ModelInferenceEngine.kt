@@ -2,16 +2,23 @@ package com.vagosolutions.doomwallpaper
 
 import android.content.Context
 import android.content.res.AssetFileDescriptor
+import android.os.Build
 import android.util.Log
 import org.json.JSONObject
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.gpu.CompatibilityList
 import org.tensorflow.lite.gpu.GpuDelegate
+import org.tensorflow.lite.nnapi.NnApiDelegate
+import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.exp
 
@@ -31,6 +38,7 @@ class ModelInferenceEngine(
         const val ACT_MOVE_FORWARD = 1
         const val ACT_TURN_LEFT = 2
         const val ACT_TURN_RIGHT = 3
+        const val LOCAL_SLM_FILENAME = "slm_model.tflite"
     }
 
     private data class CharTokenizer(
@@ -43,58 +51,256 @@ class ModelInferenceEngine(
         val enemyId: Int
     )
 
+    private enum class DelegateTier {
+        NPU,
+        GPU,
+        CPU,
+        MULTIVEC
+    }
+
+    private val appContext: Context = context.applicationContext
     private val tokenizer: CharTokenizer = loadTokenizer(context, tokenizerAssetName)
+
+    // Dedicated single-thread executor owns LiteRT Interpreter + NPU/GPU delegate lifecycle
+    // so (1) GPU/NNAPI contexts stay strictly thread-affine, (2) startup never blocks the UI,
+    // and (3) the 30 FPS raycast+GL wallpaper never stutters waiting for SLM inference.
+    private val slmExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "DoomSlmNpuWorker").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+    private val closed = AtomicBoolean(false)
+    private val slmInFlight = AtomicBoolean(false)
+
+    @Volatile
     private var interpreter: Interpreter? = null
+    private var nnApiDelegate: NnApiDelegate? = null
     private var gpuDelegate: GpuDelegate? = null
+    private var cachedModelBuffer: MappedByteBuffer? = null
+    private var cachedModelToken: String = modelAssetName
+    private var activeTier: DelegateTier = DelegateTier.MULTIVEC
 
     private val inputIds = IntArray(SEQ_LEN)
     private val depthIds = IntArray(SEQ_LEN)
+    private val workerInputIds = IntArray(SEQ_LEN)
+    private val workerDepthIds = IntArray(SEQ_LEN)
     private val inputIdsBuffer: ByteBuffer = ByteBuffer.allocateDirect(SEQ_LEN * 4).order(ByteOrder.nativeOrder())
     private val depthIdsBuffer: ByteBuffer = ByteBuffer.allocateDirect(SEQ_LEN * 4).order(ByteOrder.nativeOrder())
     private val outputLogits = Array(1) { FloatArray(4) }
+    private val latestSlmLogits = FloatArray(4)
+    private val slmLogitsLock = Any()
+
+    @Volatile
+    private var hasSlmPrediction = false
+
     private val downsampledDepth = FloatArray(GRID_W * GRID_H)
+    private val policyLogitsScratch = FloatArray(4)
+    private val slmReadScratch = FloatArray(4)
+    private val fusedLogitsScratch = FloatArray(4)
+    private val probsScratch = FloatArray(4)
+    private val actionScratch = IntArray(4)
+    private val multiInputs: Array<Any> = arrayOf(inputIdsBuffer, depthIdsBuffer)
+    private val multiOutputs: HashMap<Int, Any> = hashMapOf(0 to outputLogits)
 
-    private var committedTurnDir = 0 // -1 = left, +1 = right, 0 = none
-    private var turnCommitTicks = 0
     private var stalledFrames = 0
-    private var exploreBias = 1
-    private var exploreSwitchTicks = 0
 
-    var activeDelegateName: String = "UNINITIALIZED"
+    @Volatile
+    var hardwareNpuDetected: Boolean = false
         private set
+
+    @Volatile
+    var activeDelegateName: String = "Auto AI • Loading..."
+        private set
+
+    @Volatile
     var lastLatencyMs: Double = 0.0
         private set
+
+    @Volatile
     var lastActionProbs: FloatArray = FloatArray(4)
         private set
     val lastQuantizedDepth: FloatArray
         get() = downsampledDepth
 
     init {
-        initModelWithFallback(context, modelAssetName)
+        hardwareNpuDetected = detectHardwareNpu()
+        slmExecutor.execute {
+            if (!closed.get()) {
+                initModelWithFallback(appContext, modelAssetName)
+            }
+        }
     }
 
+    /**
+     * Detects whether this device exposes a dedicated mobile NPU/TPU/DSP accelerator
+     * (Qualcomm Hexagon, Google Tensor TPU, Samsung Exynos NPU, MediaTek APU) on Android 9+.
+     */
+    private fun detectHardwareNpu(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        val socInfo = buildString {
+            append(Build.HARDWARE)
+            append(' ')
+            append(Build.BOARD)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                append(' ')
+                append(Build.SOC_MANUFACTURER)
+                append(' ')
+                append(Build.SOC_MODEL)
+            }
+        }.lowercase(Locale.US)
+        val isKnownNpuSoc = socInfo.contains("tensor") ||
+            socInfo.contains("qcom") ||
+            socInfo.contains("qualcomm") ||
+            socInfo.contains("snapdragon") ||
+            socInfo.contains("sm8") ||
+            socInfo.contains("sm7") ||
+            socInfo.contains("exynos") ||
+            socInfo.contains("mediatek") ||
+            socInfo.contains("dimensity") ||
+            socInfo.contains("mt6") ||
+            socInfo.contains("kirin")
+        return isKnownNpuSoc && !Build.FINGERPRINT.contains("generic", ignoreCase = true)
+    }
+
+    /**
+     * Automatic hardware accelerator selector tuned for battery life on live wallpaper & widgets:
+     * 1. Hardware NPU/DSP via NNAPI (EXECUTION_PREFERENCE_LOW_POWER, FP16, no CPU emulation)
+     * 2. Mobile GPU via LiteRT GPU delegate (FP16, sustained speed for thermal efficiency)
+     * 3. CPU via XNNPACK (2 efficiency threads)
+     * 4. Lightweight zero-allocation MultiVec 40x25 tactical policy fallback
+     */
     private fun initModelWithFallback(context: Context, assetName: String) {
-        val modelBuffer = runCatching { loadMappedAsset(context, assetName) }.getOrNull()
-        if (modelBuffer != null) {
-            if (tryInitGpu(modelBuffer)) return
-            if (tryInitCpu(modelBuffer)) return
+        val loaded = loadSlmModelBuffer(context, assetName)
+        if (loaded != null) {
+            val (modelBuffer, modelToken) = loaded
+            cachedModelBuffer = modelBuffer
+            cachedModelToken = modelToken
+            initFromTier(DelegateTier.NPU)
+            return
         }
-        activeDelegateName = "MultiVec (40x25)"
+        activeTier = DelegateTier.MULTIVEC
+        activeDelegateName = "MultiVec (Auto)"
+    }
+
+    private fun initFromTier(startTier: DelegateTier) {
+        releaseInterpreterOnWorker()
+        val buf = cachedModelBuffer
+        if (buf != null) {
+            if (startTier == DelegateTier.NPU && tryInitNpu(appContext, buf, cachedModelToken)) {
+                hardwareNpuDetected = true
+                activeTier = DelegateTier.NPU
+                return
+            }
+            if (startTier.ordinal <= DelegateTier.GPU.ordinal && tryInitGpu(buf)) {
+                activeTier = DelegateTier.GPU
+                return
+            }
+            if (startTier.ordinal <= DelegateTier.CPU.ordinal && tryInitCpu(buf)) {
+                activeTier = DelegateTier.CPU
+                return
+            }
+        }
+        activeTier = DelegateTier.MULTIVEC
+        hasSlmPrediction = false
+        activeDelegateName = "MultiVec (Auto)"
+    }
+
+    private fun failoverToNextTierOnWorker() {
+        val next = when (activeTier) {
+            DelegateTier.NPU -> DelegateTier.GPU
+            DelegateTier.GPU -> DelegateTier.CPU
+            DelegateTier.CPU -> DelegateTier.MULTIVEC
+            DelegateTier.MULTIVEC -> return
+        }
+        Log.i(TAG, "Auto-switching AI accelerator from $activeTier -> $next")
+        initFromTier(next)
+    }
+
+    private fun releaseInterpreterOnWorker() {
+        runCatching { interpreter?.close() }
+        runCatching { nnApiDelegate?.close() }
+        runCatching { gpuDelegate?.close() }
+        interpreter = null
+        nnApiDelegate = null
+        gpuDelegate = null
+    }
+
+    private fun loadSlmModelBuffer(context: Context, assetName: String): Pair<MappedByteBuffer, String>? {
+        val localFile = File(context.filesDir, LOCAL_SLM_FILENAME)
+        if (localFile.exists() && localFile.length() > 0L) {
+            val mapped = runCatching { mapFileReadOnly(localFile) }.getOrNull()
+            if (mapped != null) return mapped to LOCAL_SLM_FILENAME
+        }
+        val candidates = listOf(assetName, LOCAL_SLM_FILENAME).distinct()
+        for (candidate in candidates) {
+            val mapped = runCatching { loadMappedAsset(context, candidate) }.getOrNull()
+            if (mapped != null) return mapped to candidate
+        }
+        return null
+    }
+
+    private fun mapFileReadOnly(file: File): MappedByteBuffer {
+        FileInputStream(file).use { fis ->
+            val channel = fis.channel
+            return channel.map(FileChannel.MapMode.READ_ONLY, 0L, channel.size())
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun tryInitNpu(context: Context, modelBuffer: MappedByteBuffer, modelToken: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        var delegate: NnApiDelegate? = null
+        return try {
+            val nnOpts = NnApiDelegate.Options().apply {
+                executionPreference = NnApiDelegate.Options.EXECUTION_PREFERENCE_LOW_POWER
+                allowFp16 = true
+                // Prevent NNAPI from silently falling back to slow CPU emulation;
+                // only engage if a real hardware NPU/DSP/accelerator driver accepts the graph.
+                useNnapiCpu = false
+                cacheDir = context.codeCacheDir.absolutePath
+                this.modelToken = modelToken
+            }
+            delegate = NnApiDelegate(nnOpts)
+            val options = Interpreter.Options().apply {
+                addDelegate(delegate)
+                numThreads = 2
+            }
+            val interp = Interpreter(modelBuffer, options)
+            // Verify NPU delegate actually owns tensors cleanly via allocateTensors()
+            interp.allocateTensors()
+            interpreter = interp
+            nnApiDelegate = delegate
+            activeDelegateName = "1.3M SLM • NPU (Auto)"
+            true
+        } catch (t: Throwable) {
+            runCatching { delegate?.close() }
+            Log.i(TAG, "Hardware NPU delegate unavailable, falling back to GPU/CPU: ${t.message}")
+            false
+        }
     }
 
     private fun tryInitGpu(modelBuffer: MappedByteBuffer): Boolean {
+        var delegate: GpuDelegate? = null
         return try {
             val compatList = CompatibilityList()
             if (!compatList.isDelegateSupportedOnThisDevice) return false
-            val delegate = GpuDelegate(compatList.bestOptionsForThisDevice)
+            val gpuOpts = compatList.bestOptionsForThisDevice.apply {
+                setPrecisionLossAllowed(true) // FP16 halves GPU memory bandwidth & power
+                setInferencePreference(GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
+            }
+            delegate = GpuDelegate(gpuOpts)
             val options = Interpreter.Options().apply {
                 addDelegate(delegate)
             }
-            interpreter = Interpreter(modelBuffer, options)
+            val interp = Interpreter(modelBuffer, options)
+            interp.allocateTensors()
+            interpreter = interp
             gpuDelegate = delegate
-            activeDelegateName = "GPU (LiteRT)"
+            activeDelegateName = "1.3M SLM • GPU (Auto)"
             true
         } catch (t: Throwable) {
+            runCatching { delegate?.close() }
             Log.w(TAG, "GPU unavailable: ${t.message}")
             false
         }
@@ -103,10 +309,13 @@ class ModelInferenceEngine(
     private fun tryInitCpu(modelBuffer: MappedByteBuffer): Boolean {
         return try {
             val options = Interpreter.Options().apply {
-                numThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                numThreads = 2 // Cap to 2 threads to stay on efficiency cores & reduce heat
+                useXNNPACK = true
             }
-            interpreter = Interpreter(modelBuffer, options)
-            activeDelegateName = "CPU (XNNPACK)"
+            val interp = Interpreter(modelBuffer, options)
+            interp.allocateTensors()
+            interpreter = interp
+            activeDelegateName = "1.3M SLM • CPU (Auto)"
             true
         } catch (t: Throwable) {
             Log.w(TAG, "CPU LiteRT unavailable: ${t.message}")
@@ -139,51 +348,86 @@ class ModelInferenceEngine(
         val t0 = System.nanoTime()
         encodeFrame(ascii, depth)
         val activeInterpreter = interpreter
-        val logits = if (activeInterpreter != null) {
-            inputIdsBuffer.clear()
-            depthIdsBuffer.clear()
-            for (i in 0 until SEQ_LEN) {
-                inputIdsBuffer.putInt(inputIds[i])
-                depthIdsBuffer.putInt(depthIds[i])
+        if (activeInterpreter != null && !closed.get() && slmInFlight.compareAndSet(false, true)) {
+            System.arraycopy(inputIds, 0, workerInputIds, 0, SEQ_LEN)
+            System.arraycopy(depthIds, 0, workerDepthIds, 0, SEQ_LEN)
+            runCatching {
+                slmExecutor.execute {
+                    try {
+                        val interp = interpreter
+                        if (!closed.get() && interp != null) {
+                            val slmT0 = System.nanoTime()
+                            inputIdsBuffer.clear()
+                            depthIdsBuffer.clear()
+                            for (i in 0 until SEQ_LEN) {
+                                inputIdsBuffer.putInt(workerInputIds[i])
+                                depthIdsBuffer.putInt(workerDepthIds[i])
+                            }
+                            inputIdsBuffer.rewind()
+                            depthIdsBuffer.rewind()
+                            interp.runForMultipleInputsOutputs(multiInputs, multiOutputs)
+                            val raw = outputLogits[0]
+                            val finite = raw[0].isFinite() && raw[1].isFinite() && raw[2].isFinite() && raw[3].isFinite()
+                            if (!finite) {
+                                throw IllegalStateException("Non-finite SLM logits on $activeTier")
+                            }
+                            synchronized(slmLogitsLock) {
+                                latestSlmLogits[0] = raw[0]
+                                latestSlmLogits[1] = raw[1]
+                                latestSlmLogits[2] = raw[2]
+                                latestSlmLogits[3] = raw[3]
+                            }
+                            hasSlmPrediction = true
+                            lastLatencyMs = ((System.nanoTime() - slmT0) / 1_000_000.0).coerceAtLeast(0.1)
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "SLM inference failed on $activeTier, auto-failing over: ${t.message}")
+                        if (!closed.get()) {
+                            failoverToNextTierOnWorker()
+                        }
+                    } finally {
+                        slmInFlight.set(false)
+                    }
+                }
+            }.onFailure {
+                slmInFlight.set(false)
             }
-            inputIdsBuffer.rewind()
-            depthIdsBuffer.rewind()
-            val inputs = arrayOf<Any>(inputIdsBuffer, depthIdsBuffer)
-            val outputs = hashMapOf<Int, Any>(0 to outputLogits)
-            activeInterpreter.runForMultipleInputsOutputs(inputs, outputs)
-            lastLatencyMs = ((System.nanoTime() - t0) / 1_000_000.0).coerceAtLeast(0.1)
-            val raw = outputLogits[0]
-            if (stuckNudgeActive) {
-                runMultiVecTacticalPolicy(
-                    objectiveBearingError = objectiveBearingError,
-                    movedLastStep = movedLastStep,
-                    centerWallDist = centerWallDist,
-                    leftWallDist = leftWallDist,
-                    rightWallDist = rightWallDist,
-                    waitingAtDoor = waitingAtDoor,
-                    stuckNudgeActive = true,
-                    combatTargetBearing = combatTargetBearing,
-                    hasCombatTarget = hasCombatTarget,
-                    combatTargetDist = combatTargetDist
-                )
-            } else {
-                raw
+        }
+
+        // Automatically fuse the 1.3M neural SLM logits with the tactical/NavMesh policy so
+        // combat, door waiting, corridor navigation, and stuck recovery are seamless with zero switches.
+        val tactical = runMultiVecTacticalPolicy(
+            objectiveBearingError = objectiveBearingError,
+            movedLastStep = movedLastStep,
+            centerWallDist = centerWallDist,
+            waitingAtDoor = waitingAtDoor,
+            stuckNudgeActive = stuckNudgeActive,
+            combatTargetBearing = combatTargetBearing,
+            hasCombatTarget = hasCombatTarget,
+            combatTargetDist = combatTargetDist
+        )
+
+        val logits = if (activeInterpreter != null && hasSlmPrediction && !stuckNudgeActive && !waitingAtDoor) {
+            synchronized(slmLogitsLock) {
+                slmReadScratch[0] = latestSlmLogits[0]
+                slmReadScratch[1] = latestSlmLogits[1]
+                slmReadScratch[2] = latestSlmLogits[2]
+                slmReadScratch[3] = latestSlmLogits[3]
             }
+            // Scale SLM's small logits (~[-0.5, 0.5]) into the same dynamic range and blend automatically:
+            // heavier neural control during open combat/aiming, stronger NavMesh authority near walls.
+            val slmGain = if (hasCombatTarget) 3.2f else 2.2f
+            val navWeight = if (centerWallDist < 1.1f) 0.72f else if (hasCombatTarget) 0.45f else 0.55f
+            val slmWeight = 1f - navWeight
+            for (i in 0 until 4) {
+                fusedLogitsScratch[i] = (slmReadScratch[i] * slmGain) * slmWeight + tactical[i] * navWeight
+            }
+            fusedLogitsScratch
         } else {
-            val out = runMultiVecTacticalPolicy(
-                objectiveBearingError = objectiveBearingError,
-                movedLastStep = movedLastStep,
-                centerWallDist = centerWallDist,
-                leftWallDist = leftWallDist,
-                rightWallDist = rightWallDist,
-                waitingAtDoor = waitingAtDoor,
-                stuckNudgeActive = stuckNudgeActive,
-                combatTargetBearing = combatTargetBearing,
-                hasCombatTarget = hasCombatTarget,
-                combatTargetDist = combatTargetDist
-            )
-            lastLatencyMs = ((System.nanoTime() - t0) / 1_000_000.0).coerceAtLeast(0.1)
-            out
+            if (!hasSlmPrediction) {
+                lastLatencyMs = ((System.nanoTime() - t0) / 1_000_000.0).coerceAtLeast(0.1)
+            }
+            tactical
         }
         return decodeCompositeAction(logits)
     }
@@ -192,8 +436,6 @@ class ModelInferenceEngine(
         objectiveBearingError: Float,
         movedLastStep: Boolean,
         centerWallDist: Float,
-        leftWallDist: Float,
-        rightWallDist: Float,
         waitingAtDoor: Boolean,
         stuckNudgeActive: Boolean,
         combatTargetBearing: Float,
@@ -203,12 +445,14 @@ class ModelInferenceEngine(
         var enemyWeightedX = 0f
         var enemyCount = 0
 
-        for (r in 5..17) {
-            val seqRowOffset = 1 + r * (GRID_W + 1)
-            for (c in 0 until GRID_W) {
-                if (inputIds[seqRowOffset + c] == tokenizer.enemyId) {
-                    enemyCount++
-                    enemyWeightedX += (c - GRID_W * 0.5f)
+        if (!hasCombatTarget) {
+            for (r in 5..17) {
+                val seqRowOffset = 1 + r * (GRID_W + 1)
+                for (c in 0 until GRID_W) {
+                    if (inputIds[seqRowOffset + c] == tokenizer.enemyId) {
+                        enemyCount++
+                        enemyWeightedX += (c - GRID_W * 0.5f)
+                    }
                 }
             }
         }
@@ -236,32 +480,28 @@ class ModelInferenceEngine(
             if (abs(avgOffset) < 4.5f) shootLogit = 2.9f
         }
 
-        // Hold cleanly only at rising doors while still aiming/firing through gaps
         if (waitingAtDoor) {
             forwardLogit = 0.8f
             if (abs(desiredErr) > 0.08f) {
                 if (desiredErr < 0f) leftLogit = 2.2f else rightLogit = 2.2f
             }
-            return floatArrayOf(shootLogit, forwardLogit, leftLogit, rightLogit)
+            return fillPolicyLogits(shootLogit, forwardLogit, leftLogit, rightLogit)
         }
 
-        // During active NavMesh escape or combat, keep moving continuously
         if (stuckNudgeActive) {
             forwardLogit = 3.1f
             if (abs(objectiveBearingError) > 0.08f) {
                 if (objectiveBearingError < 0f) leftLogit = 2.8f else rightLogit = 2.8f
             }
-            return floatArrayOf(shootLogit, forwardLogit, leftLogit, rightLogit)
+            return fillPolicyLogits(shootLogit, forwardLogit, leftLogit, rightLogit)
         }
 
         if (engageCombat) {
-            // Keep moving aggressively unless point-blank (<1.85 units), where circle-strafe handles range
             forwardLogit = if (combatTargetDist < 1.85f) -0.4f else 2.8f
             if (abs(combatTargetBearing) > 0.06f) {
                 if (combatTargetBearing < 0f) leftLogit = 2.6f else rightLogit = 2.6f
             }
         } else {
-            // Always advance along NavMesh; only ease off forward for sharp >105deg turns right in front of a wall
             val sharpTurnAtWall = centerWallDist < 0.55f && abs(desiredErr) > 1.85f
             forwardLogit = if (sharpTurnAtWall) -0.5f else 3.1f
             if (abs(desiredErr) > 0.06f) {
@@ -269,30 +509,44 @@ class ModelInferenceEngine(
             }
         }
 
-        return floatArrayOf(shootLogit, forwardLogit, leftLogit, rightLogit)
+        return fillPolicyLogits(shootLogit, forwardLogit, leftLogit, rightLogit)
+    }
+
+    private fun fillPolicyLogits(shoot: Float, fwd: Float, left: Float, right: Float): FloatArray {
+        policyLogitsScratch[0] = shoot
+        policyLogitsScratch[1] = fwd
+        policyLogitsScratch[2] = left
+        policyLogitsScratch[3] = right
+        return policyLogitsScratch
     }
 
     private fun encodeFrame(ascii: String, depth: FloatArray) {
         quantizeDepth40x25(depth, downsampledDepth)
-        val lines = ascii.split('\n')
         var pos = 0
 
         inputIds[pos] = tokenizer.clsId
         depthIds[pos] = DEPTH_SPECIAL_BIN
         pos++
 
+        // Zero-allocation linear scan over ascii rows (avoids ascii.split('\n') per frame)
+        val len = ascii.length
+        var strIdx = 0
         for (r in 0 until GRID_H) {
-            val rowStr = lines.getOrNull(r) ?: ""
+            val rowOff = r * GRID_W
+            var lineEnd = strIdx
+            while (lineEnd < len && ascii[lineEnd] != '\n') lineEnd++
+            val rowLen = lineEnd - strIdx
             for (c in 0 until GRID_W) {
                 inputIds[pos] = if (matchUpstreamAsciiQuirk) {
                     tokenizer.atId
                 } else {
-                    val ch = if (c < rowStr.length) rowStr[c] else ' '
+                    val ch = if (c < rowLen) ascii[strIdx + c] else ' '
                     tokenizer.charToId[ch] ?: tokenizer.unkId
                 }
-                depthIds[pos] = downsampledDepth[r * GRID_W + c].toInt().coerceIn(0, 15)
+                depthIds[pos] = downsampledDepth[rowOff + c].toInt().coerceIn(0, 15)
                 pos++
             }
+            strIdx = if (lineEnd < len) lineEnd + 1 else len
             if (r < GRID_H - 1) {
                 inputIds[pos] = tokenizer.newlineId
                 depthIds[pos] = DEPTH_SPECIAL_BIN
@@ -345,17 +599,22 @@ class ModelInferenceEngine(
             if (v > maxD) maxD = v
         }
         val span = (maxD - minD).coerceAtLeast(1e-6f)
+        val invSpan255 = 255f / span
         for (i in outBins.indices) {
-            val u8 = (((outBins[i] - minD) / span) * 255f).toInt().coerceIn(0, 255)
-            outBins[i] = (u8 / 16).coerceIn(0, 15).toFloat()
+            val u8 = ((outBins[i] - minD) * invSpan255).toInt().coerceIn(0, 255)
+            outBins[i] = (u8 ushr 4).coerceIn(0, 15).toFloat()
         }
     }
 
     private fun decodeCompositeAction(logits: FloatArray): IntArray {
-        val probs = softmax(logits)
+        val probs = softmaxIntoScratch(logits)
         lastActionProbs = probs
-        val out = IntArray(4)
-        if (interpreter == null) {
+        val out = actionScratch
+        out[0] = 0
+        out[1] = 0
+        out[2] = 0
+        out[3] = 0
+        if (interpreter == null || !hasSlmPrediction) {
             if (logits[ACT_SHOOT] > 0f) out[ACT_SHOOT] = 1
             if (logits[ACT_MOVE_FORWARD] > 0f) out[ACT_MOVE_FORWARD] = 1
             if (logits[ACT_TURN_LEFT] > 0f && logits[ACT_TURN_LEFT] >= logits[ACT_TURN_RIGHT]) {
@@ -363,13 +622,26 @@ class ModelInferenceEngine(
             } else if (logits[ACT_TURN_RIGHT] > 0f) {
                 out[ACT_TURN_RIGHT] = 1
             }
-            if (out.all { it == 0 }) out[ACT_MOVE_FORWARD] = 1
+            if (out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0) out[ACT_MOVE_FORWARD] = 1
             return out
         }
-        val order = arrayOf(0, 1, 2, 3).sortedByDescending { probs[it] }
-        out[order[0]] = 1
-        if (probs[order[1]] > 0.12f && categoryOf(order[0]) != categoryOf(order[1])) {
-            out[order[1]] = 1
+        var best0 = 0
+        var best1 = 1
+        if (probs[1] > probs[0]) {
+            best0 = 1
+            best1 = 0
+        }
+        for (i in 2..3) {
+            if (probs[i] > probs[best0]) {
+                best1 = best0
+                best0 = i
+            } else if (probs[i] > probs[best1]) {
+                best1 = i
+            }
+        }
+        out[best0] = 1
+        if (probs[best1] > 0.12f && categoryOf(best0) != categoryOf(best1)) {
+            out[best1] = 1
         }
         return out
     }
@@ -380,19 +652,18 @@ class ModelInferenceEngine(
         else -> 2
     }
 
-    private fun softmax(logits: FloatArray): FloatArray {
+    private fun softmaxIntoScratch(logits: FloatArray): FloatArray {
         var maxV = Float.NEGATIVE_INFINITY
-        for (v in logits) if (v > maxV) maxV = v
-        val probs = FloatArray(logits.size)
+        for (i in 0 until 4) if (logits[i] > maxV) maxV = logits[i]
         var sum = 0f
-        for (i in logits.indices) {
+        for (i in 0 until 4) {
             val e = exp((logits[i] - maxV).toDouble()).toFloat()
-            probs[i] = e
+            probsScratch[i] = e
             sum += e
         }
         val inv = if (sum > 0f) 1f / sum else 0f
-        for (i in probs.indices) probs[i] *= inv
-        return probs
+        for (i in 0 until 4) probsScratch[i] *= inv
+        return probsScratch
     }
 
     private fun loadTokenizer(context: Context, assetName: String): CharTokenizer {
@@ -416,7 +687,18 @@ class ModelInferenceEngine(
     }
 
     fun close() {
-        runCatching { interpreter?.close() }
-        runCatching { gpuDelegate?.close() }
+        if (!closed.compareAndSet(false, true)) return
+        runCatching {
+            slmExecutor.execute {
+                runCatching { interpreter?.close() }
+                runCatching { nnApiDelegate?.close() }
+                runCatching { gpuDelegate?.close() }
+                interpreter = null
+                nnApiDelegate = null
+                gpuDelegate = null
+            }
+            slmExecutor.shutdown()
+            slmExecutor.awaitTermination(300, TimeUnit.MILLISECONDS)
+        }
     }
 }

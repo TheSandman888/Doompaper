@@ -84,13 +84,12 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
     private val initialGzdoom = prefs.getBoolean(DoomWallpaperService.KEY_GZDOOM_MODE, true).also {
         DoomRenderSettings.gzdoomEnhanced = it
     }
-    private val seenBriefing = prefs.getBoolean(KEY_BRIEFING_SEEN, false)
     private val _uiState = MutableStateFlow(
         DoomPreviewUiState(
             delegateName = inferenceEngine.activeDelegateName,
             showHudOverlay = prefs.getBoolean(DoomWallpaperService.KEY_SHOW_HUD, true),
             gzdoomEnhanced = initialGzdoom,
-            showStartupBriefing = !seenBriefing,
+            showStartupBriefing = false,
             graphicsPackName = initialGraphicsStatus.packLabel,
             isExternalGraphicsPack = initialGraphicsStatus.isExternalPack,
             graphicsSyncMessage = initialGraphicsStatus.detail
@@ -163,7 +162,16 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
                         null
                     }
 
+                    val currentMissions = DoomMissionCatalog.missions
                     _uiState.update { state ->
+                        val updatedMissionCodes = if (
+                            state.missionCodes.size == currentMissions.size &&
+                            state.missionCodes.getOrNull(frame.missionIndex) == frame.missionCode
+                        ) {
+                            state.missionCodes
+                        } else {
+                            currentMissions.map { it.code }
+                        }
                         state.copy(
                             frameImage = bmp.asImageBitmap(),
                             frameWidth = frame.width,
@@ -184,7 +192,7 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
                             missionIndex = frame.missionIndex,
                             missionCode = frame.missionCode,
                             missionTitle = frame.missionTitle,
-                            missionCodes = DoomMissionCatalog.missions.map { it.code },
+                            missionCodes = updatedMissionCodes,
                             objectiveSummary = frame.objectiveSummary,
                             keycardsCollected = frame.keycardsCollected,
                             keycardsTotal = frame.keycardsTotal,
@@ -352,6 +360,7 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     override fun onCleared() {
+        simulator.close()
         inferenceEngine.close()
         super.onCleared()
     }

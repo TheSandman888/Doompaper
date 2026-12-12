@@ -81,6 +81,9 @@ class DoomNavMesh {
     private var pathScratch = IntArray(0)
     private var lastPathLen = 0
     private val lookaheadScratch = IntArray(4)
+    private var cachedFlowStartIdx = -1
+    private val dirX8 = intArrayOf(1, -1, 0, 0, 1, 1, -1, -1)
+    private val dirY8 = intArrayOf(0, 0, 1, -1, 1, -1, 1, -1)
 
     fun rebuild(
         map: Array<IntArray>,
@@ -109,6 +112,7 @@ class DoomNavMesh {
         heapPos = IntArray(totalCells) { -1 }
         pathScratch = IntArray(totalCells)
         lastPathLen = 0
+        cachedFlowStartIdx = -1
 
         // Layer 1 & 2: Walkability + Wall-Clearance Distance Transform
         computeClearanceTransform()
@@ -344,11 +348,6 @@ class DoomNavMesh {
 
     fun computeFlowField(startX: Double, startY: Double) {
         if (totalCells == 0) return
-        dist.fill(Float.POSITIVE_INFINITY)
-        parent.fill(-1)
-        closed.fill(false)
-        heapPos.fill(-1)
-        heapSize = 0
 
         var sx = floor(startX).toInt().coerceIn(0, mapW - 1)
         var sy = floor(startY).toInt().coerceIn(0, mapH - 1)
@@ -361,12 +360,21 @@ class DoomNavMesh {
         }
 
         val startIdx = sy * mapW + sx
+        if (startIdx == cachedFlowStartIdx) return
+        cachedFlowStartIdx = startIdx
+
+        dist.fill(Float.POSITIVE_INFINITY)
+        parent.fill(-1)
+        closed.fill(false)
+        heapPos.fill(-1)
+        heapSize = 0
+
         dist[startIdx] = 0f
         parent[startIdx] = startIdx
         heapPush(startIdx)
 
-        val dxs = intArrayOf(1, -1, 0, 0, 1, 1, -1, -1)
-        val dys = intArrayOf(0, 0, 1, -1, 1, -1, 1, -1)
+        val dxs = dirX8
+        val dys = dirY8
 
         while (heapSize > 0) {
             val cur = heapPop()
