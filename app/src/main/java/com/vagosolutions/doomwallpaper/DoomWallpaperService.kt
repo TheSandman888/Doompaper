@@ -22,8 +22,8 @@ class DoomWallpaperService : WallpaperService() {
         const val PREFS_NAME = "doom_wallpaper_prefs"
         const val KEY_SHOW_HUD = "show_hud_overlay"
         const val KEY_GZDOOM_MODE = "gzdoom_enhanced_mode"
-        private const val WALLPAPER_MAX_PIXELS = 48_000
-        private const val WALLPAPER_POWER_SAVE_PIXELS = 32_000
+        private const val WALLPAPER_MAX_PIXELS = 64_000
+        private const val WALLPAPER_POWER_SAVE_PIXELS = 42_000
         private const val TARGET_FRAME_MS = 33L
         private const val POWER_SAVE_FRAME_MS = 66L
     }
@@ -271,12 +271,32 @@ class DoomWallpaperService : WallpaperService() {
                     val budget = if (powerSaveActive) WALLPAPER_POWER_SAVE_PIXELS else WALLPAPER_MAX_PIXELS
                     doomSimulator.setViewportSize(w, h, maxPixels = budget)
                 }
+                val bmpAspect = bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()
+                val surfAspect = w.toFloat() / h.coerceAtLeast(1).toFloat()
+                if (bmpAspect > surfAspect * 1.005f) {
+                    val cropW = (bmp.height * surfAspect).toInt().coerceIn(1, bmp.width)
+                    val left = (bmp.width - cropW) / 2
+                    srcRect.set(left, 0, left + cropW, bmp.height)
+                } else if (surfAspect > bmpAspect * 1.005f) {
+                    val cropH = (bmp.width / surfAspect).toInt().coerceIn(1, bmp.height)
+                    val top = ((bmp.height - cropH) * 0.75f).toInt().coerceIn(0, bmp.height - cropH)
+                    srcRect.set(0, top, bmp.width, top + cropH)
+                } else {
+                    srcRect.set(0, 0, bmp.width, bmp.height)
+                }
                 dstRect.set(0f, 0f, w.toFloat(), h.toFloat())
                 canvas.drawBitmap(bmp, srcRect, dstRect, bitmapPaint)
 
                 if (hudText != null) {
-                    hudPaint.textSize = (minOf(w, h) * 0.032f).coerceAtLeast(22f)
-                    canvas.drawText(hudText, 24f, hudPaint.textSize + 28f, hudPaint)
+                    val baseSize = (minOf(w, h) * 0.028f).coerceIn(18f, 38f)
+                    hudPaint.textSize = baseSize
+                    val maxTextW = (w - 48f).coerceAtLeast(120f)
+                    val measured = hudPaint.measureText(hudText).coerceAtLeast(1f)
+                    if (measured > maxTextW) {
+                        hudPaint.textSize = (baseSize * (maxTextW / measured)).coerceAtLeast(14f)
+                    }
+                    val safeTop = (h * 0.055f).coerceIn(48f, 156f)
+                    canvas.drawText(hudText, 24f, safeTop + hudPaint.textSize, hudPaint)
                 }
             } catch (t: Throwable) {
                 android.util.Log.e("DoomWallpaper", "Wallpaper frame draw failed", t)

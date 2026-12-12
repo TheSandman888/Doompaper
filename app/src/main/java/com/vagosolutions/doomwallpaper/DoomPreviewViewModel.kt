@@ -215,11 +215,14 @@ class DoomPreviewViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun updateViewportSize(widthPx: Int, heightPx: Int) {
-        simulator.setViewportSize(widthPx, heightPx)
+        simulator.setViewportSize(widthPx, heightPx, maxPixels = 68_000)
     }
 
     fun setPaused(isPaused: Boolean) {
         paused = isPaused
+        if (isPaused) {
+            DoomLiveWidgetController.onCompanionAppPaused(getApplication())
+        }
     }
 
     fun toggleHudOverlay() {

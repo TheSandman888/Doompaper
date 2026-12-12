@@ -156,94 +156,184 @@ fun AiRequirementsDialog(
                         statusColor = if (uiState.isExternalGraphicsPack) PhosphorGreen else EmberAmber,
                         body = "Bring your own compatible classic .WAD file (episode or 32-map campaigns), or download free open-source Freedoom Phase 1 & 2. The engine parses PLAYPAL, TEXTURE1, FLATS, SPRITES, THINGS, LINEDEFS, SECTORS, and STBAR automatically."
                     ) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    onDismiss()
-                                    onImportWad()
-                                },
-                                enabled = !uiState.graphicsSyncInProgress,
-                                modifier = Modifier
-                                    .weight(1f, fill = true)
-                                    .widthIn(min = 104.dp)
-                                    .defaultMinSize(minHeight = 44.dp)
-                                    .testTag("dialog_import_wad_button"),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.FolderOpen,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = stringResource(R.string.load_local_wad),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    onDismiss()
-                                    onSyncFreedoomPhase1()
-                                },
-                                enabled = !uiState.graphicsSyncInProgress,
-                                modifier = Modifier
-                                    .weight(1f, fill = true)
-                                    .widthIn(min = 104.dp)
-                                    .defaultMinSize(minHeight = 44.dp)
-                                    .testTag("dialog_freedoom1_button"),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CloudDownload,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = stringResource(R.string.freedoom_phase1),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    onDismiss()
-                                    onSyncFreedoomPhase2()
-                                },
-                                enabled = !uiState.graphicsSyncInProgress,
-                                modifier = Modifier
-                                    .weight(1f, fill = true)
-                                    .widthIn(min = 104.dp)
-                                    .defaultMinSize(minHeight = 44.dp)
-                                    .testTag("dialog_freedoom2_button"),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.freedoom_phase2),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                            val stackDialogActions = maxWidth < 310.dp
+                            if (stackDialogActions) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onDismiss()
+                                            onImportWad()
+                                        },
+                                        enabled = !uiState.graphicsSyncInProgress,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .defaultMinSize(minHeight = 46.dp)
+                                            .testTag("dialog_import_wad_button"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.FolderOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = stringResource(R.string.load_local_wad),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                onDismiss()
+                                                onSyncFreedoomPhase1()
+                                            },
+                                            enabled = !uiState.graphicsSyncInProgress,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .defaultMinSize(minHeight = 46.dp)
+                                                .testTag("dialog_freedoom1_button"),
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.CloudDownload,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = stringResource(R.string.freedoom_phase1),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onDismiss()
+                                                onSyncFreedoomPhase2()
+                                            },
+                                            enabled = !uiState.graphicsSyncInProgress,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .defaultMinSize(minHeight = 46.dp)
+                                                .testTag("dialog_freedoom2_button"),
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.freedoom_phase2),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onDismiss()
+                                            onImportWad()
+                                        },
+                                        enabled = !uiState.graphicsSyncInProgress,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 46.dp)
+                                            .testTag("dialog_import_wad_button"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.FolderOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = stringResource(R.string.load_local_wad),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onDismiss()
+                                            onSyncFreedoomPhase1()
+                                        },
+                                        enabled = !uiState.graphicsSyncInProgress,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 46.dp)
+                                            .testTag("dialog_freedoom1_button"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CloudDownload,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = stringResource(R.string.freedoom_phase1),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onDismiss()
+                                            onSyncFreedoomPhase2()
+                                        },
+                                        enabled = !uiState.graphicsSyncInProgress,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 46.dp)
+                                            .testTag("dialog_freedoom2_button"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.freedoom_phase2),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -264,15 +354,29 @@ fun AiRequirementsDialog(
                             "• L5 Cost-Weighted 8-Way Flow-Field Planner\n" +
                             "• L6 Funnel Smoother + 3-Tier Stuck Watchdog"
                     ) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            MiniMetricBadge("Cells", "${nav.walkableCells}", Modifier.weight(1f).widthIn(min = 68.dp))
-                            MiniMetricBadge("Doors", "${nav.doorPortals}", Modifier.weight(1f).widthIn(min = 68.dp))
-                            MiniMetricBadge("Hazards", "${nav.hazardCells}", Modifier.weight(1f).widthIn(min = 68.dp))
-                            MiniMetricBadge("Regions", "${nav.connectedRegions}", Modifier.weight(1f).widthIn(min = 68.dp))
+                        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                            if (maxWidth < 290.dp) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        MiniMetricBadge("Cells", "${nav.walkableCells}", Modifier.weight(1f))
+                                        MiniMetricBadge("Doors", "${nav.doorPortals}", Modifier.weight(1f))
+                                    }
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        MiniMetricBadge("Hazards", "${nav.hazardCells}", Modifier.weight(1f))
+                                        MiniMetricBadge("Regions", "${nav.connectedRegions}", Modifier.weight(1f))
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    MiniMetricBadge("Cells", "${nav.walkableCells}", Modifier.weight(1f))
+                                    MiniMetricBadge("Doors", "${nav.doorPortals}", Modifier.weight(1f))
+                                    MiniMetricBadge("Hazards", "${nav.hazardCells}", Modifier.weight(1f))
+                                    MiniMetricBadge("Regions", "${nav.connectedRegions}", Modifier.weight(1f))
+                                }
+                            }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         OutlinedButton(
@@ -416,7 +520,8 @@ private fun RequirementSectionCard(
                 Surface(
                     color = statusColor.copy(alpha = 0.15f),
                     shape = RoundedCornerShape(6.dp),
-                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f))
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f)),
+                    modifier = Modifier.widthIn(max = 152.dp)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -433,7 +538,8 @@ private fun RequirementSectionCard(
                             text = statusText,
                             style = MaterialTheme.typography.labelSmall,
                             color = statusColor,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

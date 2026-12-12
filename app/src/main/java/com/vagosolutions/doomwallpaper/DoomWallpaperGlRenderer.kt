@@ -175,12 +175,21 @@ class DoomWallpaperGlRenderer {
     private var pixelUploadBuffer: IntBuffer? = null
     private var pixelUploadCapacity = 0
 
+    private var lastQuadFrameW = 0
+    private var lastQuadFrameH = 0
+    private var lastQuadSurfW = 0
+    private var lastQuadSurfH = 0
+
     private var hudBitmap: Bitmap? = null
     private var hudCanvas: Canvas? = null
     private var lastHudText: String? = null
     private var lastHudSurfaceW = 0
+    private val hudBgPaint = Paint().apply {
+        color = Color.argb(148, 8, 6, 6)
+        isAntiAlias = true
+    }
     private val hudPaint = Paint().apply {
-        color = Color.RED
+        color = Color.parseColor("#FFFF453A")
         typeface = Typeface.MONOSPACE
         isAntiAlias = true
     }
@@ -246,6 +255,8 @@ class DoomWallpaperGlRenderer {
             GLES20.glUniform1f(uOverdrivePulse, frame.overdrivePulse)
             GLES20.glUniform1f(uViewRatio, frame.viewportHeightRatio)
             GLES20.glUniform1f(uSwapRB, swapRbValue)
+
+            updateSceneQuadForAspect(frame.width, frame.height, surfaceWidth, surfaceHeight)
 
             fullscreenBuffer.position(0)
             GLES20.glEnableVertexAttribArray(aScenePos)
@@ -327,11 +338,61 @@ class DoomWallpaperGlRenderer {
         }
     }
 
+    private fun updateSceneQuadForAspect(frameW: Int, frameH: Int, surfW: Int, surfH: Int) {
+        if (frameW <= 0 || frameH <= 0 || surfW <= 0 || surfH <= 0) return
+        if (frameW == lastQuadFrameW && frameH == lastQuadFrameH && surfW == lastQuadSurfW && surfH == lastQuadSurfH) {
+            return
+        }
+        lastQuadFrameW = frameW
+        lastQuadFrameH = frameH
+        lastQuadSurfW = surfW
+        lastQuadSurfH = surfH
+
+        val frameAspect = frameW.toFloat() / frameH.toFloat()
+        val surfAspect = surfW.toFloat() / surfH.toFloat()
+        var u0 = 0f
+        var u1 = 1f
+        var v0 = 0f
+        var v1 = 1f
+        if (frameAspect > surfAspect * 1.005f) {
+            // Frame is wider than surface -> crop left/right evenly so aspect stays 1:1
+            val keep = (surfAspect / frameAspect).coerceIn(0.25f, 1f)
+            val trim = (1f - keep) * 0.5f
+            u0 = trim
+            u1 = 1f - trim
+        } else if (surfAspect > frameAspect * 1.005f) {
+            // Surface is wider than frame -> anchor bottom status bar and trim top slightly
+            val keep = (frameAspect / surfAspect).coerceIn(0.25f, 1f)
+            v0 = (1f - keep) * 0.75f
+            v1 = (v0 + keep).coerceAtMost(1f)
+        }
+
+        fullscreenBuffer.clear()
+        fullscreenBuffer.put(
+            floatArrayOf(
+                -1f, -1f, u0, v1,
+                 1f, -1f, u1, v1,
+                -1f,  1f, u0, v0,
+                 1f,  1f, u1, v0
+            )
+        )
+        fullscreenBuffer.position(0)
+    }
+
     private fun drawHudOverlay(hudText: String) {
         val minDim = minOf(surfaceWidth, surfaceHeight)
-        val textPx = (minDim * 0.032f).coerceAtLeast(22f)
-        val bmpW = surfaceWidth.coerceIn(256, 1024)
-        val bmpH = (textPx * 1.9f).toInt().coerceIn(40, 128)
+        val bmpW = surfaceWidth.coerceIn(256, 1600)
+        val baseTextPx = (minDim * 0.028f).coerceIn(18f, 38f)
+        val sidePad = (bmpW * 0.035f).coerceIn(16f, 44f)
+        val maxTextWidth = (bmpW - sidePad * 2f - 24f).coerceAtLeast(120f)
+        hudPaint.textSize = baseTextPx
+        val measured = hudPaint.measureText(hudText).coerceAtLeast(1f)
+        val textPx = if (measured > maxTextWidth) {
+            (baseTextPx * (maxTextWidth / measured)).coerceAtLeast(14f)
+        } else {
+            baseTextPx
+        }
+        val bmpH = (textPx * 2.15f).toInt().coerceIn(40, 128)
 
         if (hudBitmap == null || hudBitmap!!.width != bmpW || hudBitmap!!.height != bmpH) {
             hudBitmap?.recycle()
@@ -346,17 +407,29 @@ class DoomWallpaperGlRenderer {
             val canvas = hudCanvas!!
             canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
             hudPaint.textSize = textPx
-            canvas.drawText(hudText, 24f, textPx + 14f, hudPaint)
+            val textW = hudPaint.measureText(hudText)
+            val pillPadX = (textPx * 0.45f).coerceAtLeast(10f)
+            val pillLeft = sidePad
+            val pillRight = (pillLeft + textW + pillPadX * 2f).coerceAtMost(bmpW - sidePad)
+            val pillTop = (bmpH * 0.12f)
+            val pillBot = (bmpH * 0.88f)
+            val radius = (bmpH * 0.22f)
+            canvas.drawRoundRect(pillLeft, pillTop, pillRight, pillBot, radius, radius, hudBgPaint)
+            val fm = hudPaint.fontMetrics
+            val baseline = (pillTop + pillBot) * 0.5f - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText(hudText, pillLeft + pillPadX, baseline, hudPaint)
 
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, hudTexId)
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, hudBitmap, 0)
         }
 
+        // Offset cleanly below the Android status bar / camera cutout
+        val safeTopPx = (surfaceHeight * 0.055f).coerceIn(48f, 156f)
         val ndcW = (bmpW.toFloat() / surfaceWidth.coerceAtLeast(1)) * 2f
         val ndcH = (bmpH.toFloat() / surfaceHeight.coerceAtLeast(1)) * 2f
         val left = -1f
         val right = (-1f + ndcW).coerceAtMost(1f)
-        val top = 1f - (14f / surfaceHeight.coerceAtLeast(1)) * 2f
+        val top = 1f - (safeTopPx / surfaceHeight.coerceAtLeast(1)) * 2f
         val bottom = (top - ndcH).coerceAtLeast(-1f)
 
         hudQuadBuffer.clear()

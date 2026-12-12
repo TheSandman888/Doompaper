@@ -213,8 +213,8 @@ fun DoomCompanionScreen(
         ) {
             BoxWithConstraints(
                 modifier = Modifier
-                    .fillMaxSize()
                     .widthIn(max = 1140.dp)
+                    .fillMaxSize()
             ) {
                 val isCompactWidth = maxWidth < 380.dp
                 val isExpandedWidth = maxWidth >= 840.dp
@@ -296,9 +296,9 @@ fun DoomCompanionScreen(
                         }
                     }
                 } else {
-                    val portraitViewportHeight = (maxHeight * 0.40f)
-                        .coerceAtMost(480.dp)
-                        .coerceAtLeast(190.dp)
+                    val maxPortraitH = (maxHeight * 0.44f).coerceAtLeast(210.dp).coerceAtMost(460.dp)
+                    val portraitViewportHeight = (maxWidth * 0.72f)
+                        .coerceIn(210.dp, maxPortraitH)
                     val pinCta = maxHeight >= 560.dp
 
                     Column(
@@ -588,7 +588,7 @@ private fun LiveViewportCard(
                     Image(
                         bitmap = frame,
                         contentDescription = stringResource(R.string.live_preview_label),
-                        contentScale = ContentScale.FillBounds,
+                        contentScale = ContentScale.Crop,
                         filterQuality = if (uiState.gzdoomEnhanced) FilterQuality.Low else FilterQuality.None,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -691,18 +691,18 @@ private fun LiveViewportCard(
 
                 if (uiState.showHudOverlay) {
                     val msText = String.format(Locale.US, "%.1f", uiState.latencyMs)
-                    val actText = uiState.activeAction.joinToString(prefix = "[", postfix = "]")
+                    val actText = uiState.activeAction.joinToString(separator = "", prefix = "[", postfix = "]")
                     Text(
-                        text = "${uiState.missionCode} | ${uiState.activeWeaponLabel} | AI: ${uiState.delegateName} (${msText}ms) | ACT: $actText",
+                        text = "${uiState.missionCode} • ${uiState.activeWeaponLabel} • ${uiState.delegateName} (${msText}ms) $actText",
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFFFF3B30),
+                        color = Color(0xFFFF453A),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(8.dp)
-                            .background(Color(0x99000000), RoundedCornerShape(4.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .background(Color(0xAA000000), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
             }
@@ -1093,7 +1093,6 @@ private fun ControlsRow(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FreedoomAssetsCard(
     uiState: DoomPreviewUiState,
@@ -1109,257 +1108,424 @@ private fun FreedoomAssetsCard(
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val useStackedActions = maxWidth < 340.dp
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = stringResource(R.string.freedoom_card_title),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(Alignment.CenterVertically)
-                )
-                Surface(
-                    color = if (uiState.isExternalGraphicsPack) Color(0xFF0E331A) else MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (uiState.isExternalGraphicsPack) PhosphorGreen else MaterialTheme.colorScheme.outline
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "${uiState.graphicsPackName} • ${uiState.missionCodes.size}m",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (uiState.isExternalGraphicsPack) PhosphorGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        text = stringResource(R.string.freedoom_card_title),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                }
-            }
-
-            Text(
-                text = uiState.graphicsSyncMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            if (uiState.graphicsSyncInProgress) {
-                LinearProgressIndicator(
-                    progress = { uiState.graphicsSyncProgress.coerceIn(0.02f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = PhosphorGreen,
-                    trackColor = MaterialTheme.colorScheme.surfaceVariant
-                )
-            }
-
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onImportWad,
-                    enabled = !uiState.graphicsSyncInProgress,
-                    modifier = Modifier
-                        .weight(1f, fill = true)
-                        .widthIn(min = 104.dp)
-                        .defaultMinSize(minHeight = 46.dp)
-                        .testTag("import_wad_button"),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    border = BorderStroke(1.dp, EmberAmber.copy(alpha = 0.7f))
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.FolderOpen,
-                        contentDescription = null,
-                        tint = EmberAmber,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.load_local_wad),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmberAmber,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Button(
-                    onClick = onSyncFreedoom1,
-                    enabled = !uiState.graphicsSyncInProgress,
-                    modifier = Modifier
-                        .weight(1f, fill = true)
-                        .widthIn(min = 104.dp)
-                        .defaultMinSize(minHeight = 46.dp)
-                        .testTag("sync_freedoom_button"),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CloudDownload,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.freedoom_phase1),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Button(
-                    onClick = onSyncFreedoom2,
-                    enabled = !uiState.graphicsSyncInProgress,
-                    modifier = Modifier
-                        .weight(1f, fill = true)
-                        .widthIn(min = 104.dp)
-                        .defaultMinSize(minHeight = 46.dp)
-                        .testTag("sync_freedoom2_button"),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
-                ) {
-                    Text(
-                        text = stringResource(R.string.freedoom_phase2),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                if (uiState.isExternalGraphicsPack) {
-                    IconButton(
-                        onClick = onResetPack,
-                        enabled = !uiState.graphicsSyncInProgress,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("reset_graphics_button")
+                    Surface(
+                        color = if (uiState.isExternalGraphicsPack) Color(0xFF0E331A) else MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (uiState.isExternalGraphicsPack) PhosphorGreen else MaterialTheme.colorScheme.outline
+                        ),
+                        modifier = Modifier.widthIn(max = 172.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Restore,
-                            contentDescription = stringResource(R.string.reset_graphics_pack),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        Text(
+                            text = "${uiState.graphicsPackName} • ${uiState.missionCodes.size}m",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (uiState.isExternalGraphicsPack) PhosphorGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-            }
 
-            OutlinedButton(
-                onClick = onOpenRequirements,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 46.dp)
-                    .testTag("ai_setup_submenu_button"),
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Layers,
-                    contentDescription = null,
-                    tint = PhosphorGreen,
-                    modifier = Modifier.size(15.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "${stringResource(R.string.ai_setup_button)} • ${uiState.navDiagnostics.walkableCells} NavCells",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    text = uiState.graphicsSyncMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+
+                if (uiState.graphicsSyncInProgress) {
+                    LinearProgressIndicator(
+                        progress = { uiState.graphicsSyncProgress.coerceIn(0.02f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = PhosphorGreen,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                    )
+                }
+
+                if (useStackedActions) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = onImportWad,
+                                enabled = !uiState.graphicsSyncInProgress,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("import_wad_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                border = BorderStroke(1.dp, EmberAmber.copy(alpha = 0.7f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = null,
+                                    tint = EmberAmber,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(R.string.load_local_wad),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmberAmber,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (uiState.isExternalGraphicsPack) {
+                                IconButton(
+                                    onClick = onResetPack,
+                                    enabled = !uiState.graphicsSyncInProgress,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("reset_graphics_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Restore,
+                                        contentDescription = stringResource(R.string.reset_graphics_pack),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                onClick = onSyncFreedoom1,
+                                enabled = !uiState.graphicsSyncInProgress,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("sync_freedoom_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CloudDownload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(R.string.freedoom_phase1),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Button(
+                                onClick = onSyncFreedoom2,
+                                enabled = !uiState.graphicsSyncInProgress,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("sync_freedoom2_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.freedoom_phase2),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = onImportWad,
+                            enabled = !uiState.graphicsSyncInProgress,
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("import_wad_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            border = BorderStroke(1.dp, EmberAmber.copy(alpha = 0.7f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = EmberAmber,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.load_local_wad),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmberAmber,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Button(
+                            onClick = onSyncFreedoom1,
+                            enabled = !uiState.graphicsSyncInProgress,
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("sync_freedoom_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CloudDownload,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.freedoom_phase1),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Button(
+                            onClick = onSyncFreedoom2,
+                            enabled = !uiState.graphicsSyncInProgress,
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("sync_freedoom2_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        ) {
+                            Text(
+                                text = stringResource(R.string.freedoom_phase2),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (uiState.isExternalGraphicsPack) {
+                            IconButton(
+                                onClick = onResetPack,
+                                enabled = !uiState.graphicsSyncInProgress,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("reset_graphics_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Restore,
+                                    contentDescription = stringResource(R.string.reset_graphics_pack),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onOpenRequirements,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("ai_setup_submenu_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Layers,
+                        contentDescription = null,
+                        tint = PhosphorGreen,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "${stringResource(R.string.ai_setup_button)} • ${uiState.navDiagnostics.walkableCells} NavCells",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PrimaryWallpaperCta(
     onSetWallpaper: () -> Unit,
     onAddWidget: () -> Unit
 ) {
-    FlowRow(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Button(
-            onClick = onSetWallpaper,
-            modifier = Modifier
-                .weight(1.15f, fill = true)
-                .widthIn(min = 156.dp)
-                .defaultMinSize(minHeight = 50.dp)
-                .testTag("set_live_wallpaper_button"),
-            shape = RoundedCornerShape(14.dp),
-            contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = HellfireCrimson,
-                contentColor = Color.White
-            )
-        ) {
-            Icon(
-                imageVector = Icons.Default.Wallpaper,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.set_live_wallpaper),
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val stackButtons = maxWidth < 330.dp
+        if (stackButtons) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onSetWallpaper,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 50.dp)
+                        .testTag("set_live_wallpaper_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = HellfireCrimson,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Wallpaper,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.set_live_wallpaper),
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
-        OutlinedButton(
-            onClick = onAddWidget,
-            modifier = Modifier
-                .weight(0.95f, fill = true)
-                .widthIn(min = 140.dp)
-                .defaultMinSize(minHeight = 50.dp)
-                .testTag("add_live_widget_button"),
-            shape = RoundedCornerShape(14.dp),
-            contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
-            border = BorderStroke(1.2.dp, PhosphorGreen.copy(alpha = 0.78f))
-        ) {
-            Icon(
-                imageVector = Icons.Default.Widgets,
-                contentDescription = null,
-                tint = PhosphorGreen,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.add_live_widget),
-                style = MaterialTheme.typography.titleSmall,
-                color = PhosphorGreen,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+                OutlinedButton(
+                    onClick = onAddWidget,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 50.dp)
+                        .testTag("add_live_widget_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 14.dp),
+                    border = BorderStroke(1.2.dp, PhosphorGreen.copy(alpha = 0.78f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Widgets,
+                        contentDescription = null,
+                        tint = PhosphorGreen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.add_live_widget),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = PhosphorGreen,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onSetWallpaper,
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .defaultMinSize(minHeight = 50.dp)
+                        .testTag("set_live_wallpaper_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = HellfireCrimson,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Wallpaper,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.set_live_wallpaper),
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onAddWidget,
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .defaultMinSize(minHeight = 50.dp)
+                        .testTag("add_live_widget_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp, horizontal = 12.dp),
+                    border = BorderStroke(1.2.dp, PhosphorGreen.copy(alpha = 0.78f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Widgets,
+                        contentDescription = null,
+                        tint = PhosphorGreen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.add_live_widget),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = PhosphorGreen,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }

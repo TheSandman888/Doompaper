@@ -144,27 +144,29 @@ object DoomStatusBar {
         }
 
         val cx = internalW / 2
-        val faceH = (barH - 6).coerceIn(20, 36)
-        val faceW = ((faceH * 24) / 26).coerceIn(18, 34)
+        val compactDigits = internalW < 236 || barH < 28
+        val digitH = if (compactDigits) 9 else 11
+        val faceH = (barH - 4).coerceIn(20, 34)
+        val faceW = ((faceH * 24) / 26).coerceIn(18, 32)
         val faceY = startY + ((barH - faceH) / 2).coerceAtLeast(2)
-        val numTopY = startY + ((barH - 18) / 2).coerceAtLeast(3)
-        val labelY = (startY + barH - 7).coerceAtMost(internalH - 6)
-        val keysTopY = startY + ((barH - 26) / 2).coerceAtLeast(2)
+        val labelY = (startY + barH - 6).coerceAtMost(internalH - 6)
+        val numTopY = (startY + ((labelY - startY - digitH) / 2).coerceAtLeast(2)).coerceAtLeast(startY + 2)
+        val keysTopY = startY + ((barH - 24) / 2).coerceAtLeast(2)
 
         val faceX: Int
         if (customBar != null) {
-            // Exact proportional DOOM 320px STBAR alignment so numbers & face line up at any aspect ratio
-            val ammoRight = (internalW * 44) / 320
-            val healthRight = (internalW * 97) / 320
-            val armorRight = (internalW * 228) / 320
-            val keysX = (internalW * 239) / 320
+            // Exact proportional DOOM 320px STBAR alignment, switching to compact digits on narrow viewports
+            val ammoRight = ((internalW * 44) / 320).coerceAtLeast(if (compactDigits) 18 else 24)
+            val healthRight = ((internalW * 97) / 320).coerceAtLeast(ammoRight + if (compactDigits) 24 else 32)
             val faceSlotLeft = (internalW * 143) / 320
             val faceSlotW = ((internalW * 34) / 320).coerceAtLeast(faceW)
-            faceX = faceSlotLeft + (faceSlotW - faceW) / 2
+            faceX = (faceSlotLeft + (faceSlotW - faceW) / 2).coerceIn(healthRight + 2, internalW - faceW - 42)
+            val armorRight = ((internalW * 228) / 320).coerceIn(faceX + faceW + (if (compactDigits) 26 else 34), internalW - 18)
+            val keysX = ((internalW * 239) / 320).coerceIn(armorRight + 3, internalW - 12)
 
-            drawBigNumberRight(pixels, internalW, internalH, ammoRight, numTopY, ammo, false)
-            drawBigNumberRight(pixels, internalW, internalH, healthRight, numTopY, health, true)
-            drawBigNumberRight(pixels, internalW, internalH, armorRight, numTopY, armor, true)
+            drawBigNumberRight(pixels, internalW, internalH, ammoRight, numTopY, ammo, false, compactDigits)
+            drawBigNumberRight(pixels, internalW, internalH, healthRight, numTopY, health, true, compactDigits)
+            drawBigNumberRight(pixels, internalW, internalH, armorRight, numTopY, armor, true, compactDigits)
             drawKeySlots(pixels, internalW, internalH, keysX, keysTopY, hasBlueKey, hasYellowKey, hasRedKey)
         } else if (internalW >= 320) {
             // Wide proportional 6-panel 1993 DOOM STBAR layout (zero overlap at all widths >= 320)
@@ -193,10 +195,10 @@ object DoomStatusBar {
             drawBevelDivider(pixels, internalW, internalH, startY, armrEnd)
             drawBevelDivider(pixels, internalW, internalH, startY, keysEnd)
 
-            drawBigNumberRight(pixels, internalW, internalH, ammoEnd - 5, numTopY, ammo, false)
+            drawBigNumberRight(pixels, internalW, internalH, ammoEnd - 5, numTopY, ammo, false, false)
             drawTinyWhiteLabel(pixels, internalW, internalH, ((panelLeft + ammoEnd) / 2 - 10).coerceAtLeast(panelLeft + 2), labelY, "AMMO")
 
-            drawBigNumberRight(pixels, internalW, internalH, hlthEnd - 5, numTopY, health, true)
+            drawBigNumberRight(pixels, internalW, internalH, hlthEnd - 5, numTopY, health, true, false)
             drawTinyWhiteLabel(pixels, internalW, internalH, ((hlthStart + hlthEnd) / 2 - 14).coerceAtLeast(hlthStart + 2), labelY, "HEALTH")
 
             if (armsEnd - armsStart >= 26) {
@@ -207,7 +209,7 @@ object DoomStatusBar {
                 )
             }
 
-            drawBigNumberRight(pixels, internalW, internalH, armrEnd - 5, numTopY, armor, true)
+            drawBigNumberRight(pixels, internalW, internalH, armrEnd - 5, numTopY, armor, true, false)
             drawTinyWhiteLabel(pixels, internalW, internalH, ((armrStart + armrEnd) / 2 - 12).coerceAtLeast(armrStart + 2), labelY, "ARMOR")
 
             drawKeySlots(pixels, internalW, internalH, keysStart + 4, keysTopY, hasBlueKey, hasYellowKey, hasRedKey)
@@ -218,30 +220,47 @@ object DoomStatusBar {
                 drawTinyYellowLabel(pixels, internalW, internalH, tallyStart + 3, startY + 21, missionCode)
             }
         } else {
-            // Compact portrait STBAR: AMMO | HEALTH% | DOOMGUY | ARMOR% | KEYS (guaranteed non-overlapping)
+            // Compact portrait/widget STBAR: AMMO | HEALTH% | DOOMGUY | ARMOR% | KEYS
+            // Guaranteed non-overlapping at all widths >= 160px
             faceX = cx - faceW / 2
             val faceRight = faceX + faceW
-            val leftW = (faceX - 2).coerceAtLeast(48)
+            val leftAvail = (faceX - 2).coerceAtLeast(56)
+            val ammoEnd = (leftAvail * 0.43f).toInt().coerceIn(26, leftAvail - 32)
             val rightStart = faceRight + 2
-            val keysW = 16
-            val armorEnd = (internalW - keysW - 2).coerceAtLeast(rightStart + 36)
-            val ammoEnd = (leftW * 0.42f).toInt().coerceAtLeast(28)
+            val keysW = 14
+            val armorEnd = (internalW - keysW - 2).coerceAtLeast(rightStart + 32)
 
             drawBevelDivider(pixels, internalW, internalH, startY, ammoEnd)
             drawBevelDivider(pixels, internalW, internalH, startY, faceX - 2)
             drawBevelDivider(pixels, internalW, internalH, startY, faceRight + 1)
             drawBevelDivider(pixels, internalW, internalH, startY, armorEnd)
 
-            drawBigNumberRight(pixels, internalW, internalH, ammoEnd - 4, numTopY, ammo, false)
-            drawTinyWhiteLabel(pixels, internalW, internalH, (ammoEnd / 2 - 10).coerceAtLeast(2), labelY, "AMMO")
+            val pad = if (compactDigits) 2 else 4
+            drawBigNumberRight(pixels, internalW, internalH, ammoEnd - pad, numTopY, ammo, false, compactDigits)
+            val ammoLabel = if (ammoEnd < 26) "AM" else "AMMO"
+            drawTinyWhiteLabel(pixels, internalW, internalH, ((ammoEnd - ammoLabel.length * 5) / 2).coerceAtLeast(2), labelY, ammoLabel)
 
-            drawBigNumberRight(pixels, internalW, internalH, faceX - 5, numTopY, health, true)
-            drawTinyWhiteLabel(pixels, internalW, internalH, ((ammoEnd + faceX) / 2 - 14).coerceAtLeast(ammoEnd + 2), labelY, "HEALTH")
+            drawBigNumberRight(pixels, internalW, internalH, faceX - 2 - pad, numTopY, health, true, compactDigits)
+            val hlthSlotW = (faceX - 2) - (ammoEnd + 2)
+            val hlthLabel = if (hlthSlotW < 34) "HP" else "HEALTH"
+            drawTinyWhiteLabel(
+                pixels, internalW, internalH,
+                (ammoEnd + 2 + (hlthSlotW - hlthLabel.length * 5) / 2).coerceAtLeast(ammoEnd + 2),
+                labelY,
+                hlthLabel
+            )
 
-            drawBigNumberRight(pixels, internalW, internalH, armorEnd - 4, numTopY, armor, true)
-            drawTinyWhiteLabel(pixels, internalW, internalH, ((rightStart + armorEnd) / 2 - 12).coerceAtLeast(rightStart + 2), labelY, "ARMOR")
+            drawBigNumberRight(pixels, internalW, internalH, armorEnd - pad, numTopY, armor, true, compactDigits)
+            val armrSlotW = armorEnd - rightStart
+            val armrLabel = if (armrSlotW < 30) "ARM" else "ARMOR"
+            drawTinyWhiteLabel(
+                pixels, internalW, internalH,
+                (rightStart + (armrSlotW - armrLabel.length * 5) / 2).coerceAtLeast(rightStart + 1),
+                labelY,
+                armrLabel
+            )
 
-            drawKeySlots(pixels, internalW, internalH, armorEnd + 4, keysTopY, hasBlueKey, hasYellowKey, hasRedKey)
+            drawKeySlots(pixels, internalW, internalH, (armorEnd + 3).coerceAtMost(internalW - 11), keysTopY, hasBlueKey, hasYellowKey, hasRedKey)
         }
 
         // Center Doomguy Animated Portrait Box
@@ -277,19 +296,55 @@ object DoomStatusBar {
         rightX: Int,
         topY: Int,
         value: Int,
-        includePercent: Boolean
+        includePercent: Boolean,
+        compact: Boolean = false
     ) {
         val text = value.coerceIn(0, 999).toString()
+        val step = if (compact) 6 else 8
         var cursorX = rightX
         if (includePercent) {
-            cursorX -= 8
-            drawGlyph11(pixels, w, h, cursorX, topY, percentGlyph)
+            cursorX -= step
+            if (compact) {
+                drawGlyphCompact9(pixels, w, h, cursorX, topY, percentGlyph)
+            } else {
+                drawGlyph11(pixels, w, h, cursorX, topY, percentGlyph)
+            }
         }
         for (i in text.length - 1 downTo 0) {
             val digit = text[i] - '0'
-            cursorX -= 8
+            cursorX -= step
             if (digit in 0..9) {
-                drawGlyph11(pixels, w, h, cursorX, topY, bigDigits[digit])
+                if (compact) {
+                    drawGlyphCompact9(pixels, w, h, cursorX, topY, bigDigits[digit])
+                } else {
+                    drawGlyph11(pixels, w, h, cursorX, topY, bigDigits[digit])
+                }
+            }
+        }
+    }
+
+    private fun drawGlyphCompact9(pixels: IntArray, w: Int, h: Int, gx: Int, gy: Int, rows: IntArray) {
+        // Crisp 5x9 scaled sampling of the 7x11 classic DOOM digits for portrait & widget status bars
+        for (dy in 0 until 9) {
+            val srcRow = (dy * rows.size) / 9
+            val bits = rows[srcRow.coerceIn(0, rows.lastIndex)]
+            val fg = when {
+                dy <= 2 -> 0xFFFF4238.toInt()
+                dy <= 5 -> 0xFFE62018.toInt()
+                else -> 0xFFA8120C.toInt()
+            }
+            for (dx in 0 until 5) {
+                val srcCol = (dx * 7) / 5
+                if ((bits shr (6 - srcCol)) and 1 == 1) {
+                    val px = gx + dx
+                    val py = gy + dy
+                    if (px + 1 in 0 until w && py + 1 in 0 until h) {
+                        pixels[(py + 1) * w + (px + 1)] = 0xFF1A0606.toInt()
+                    }
+                    if (px in 0 until w && py in 0 until h) {
+                        pixels[py * w + px] = fg
+                    }
+                }
             }
         }
     }

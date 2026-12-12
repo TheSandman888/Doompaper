@@ -287,21 +287,49 @@ class DoomEngineSimulator(
      * home screen widgets stay fluid on high-DPI phones with zero letterboxing.
      */
     @Synchronized
-    fun setViewportSize(targetWidth: Int, targetHeight: Int, maxPixels: Int = 52_000) {
+    fun setViewportSize(targetWidth: Int, targetHeight: Int, maxPixels: Int = 68_000) {
         if (targetWidth <= 0 || targetHeight <= 0) return
-        val aspect = (targetWidth.toDouble() / targetHeight.toDouble()).coerceIn(0.38, 2.6)
-        val budget = maxPixels.coerceIn(18_000, 96_000)
+        val aspect = (targetWidth.toDouble() / targetHeight.toDouble()).coerceIn(0.40, 2.50)
+        val budget = maxPixels.coerceIn(22_000, 120_000)
 
-        val idealH = sqrt(budget / aspect).roundToInt()
-        val idealW = (idealH * aspect).roundToInt()
+        var idealH = sqrt(budget / aspect)
+        var idealW = idealH * aspect
 
-        val newInternalW = ((idealW.coerceIn(136, 360) + 1) / 2) * 2
-        val newInternalH = ((idealH.coerceIn(120, 360) + 1) / 2) * 2
+        // Scale BOTH axes together when hitting min/max bounds so aspect ratio stays exact
+        val minW = 192.0
+        val minH = 120.0
+        val maxW = 384.0
+        val maxH = 420.0
 
+        if (idealW < minW) {
+            val s = minW / idealW
+            idealW *= s
+            idealH *= s
+        }
+        if (idealH < minH) {
+            val s = minH / idealH
+            idealW *= s
+            idealH *= s
+        }
+        if (idealW > maxW) {
+            val s = maxW / idealW
+            idealW *= s
+            idealH *= s
+        }
+        if (idealH > maxH) {
+            val s = maxH / idealH
+            idealW *= s
+            idealH *= s
+        }
+
+        val newInternalW = ((idealW.roundToInt().coerceIn(160, 384) + 1) / 2) * 2
+        val newInternalH = ((idealH.roundToInt().coerceIn(112, 420) + 1) / 2) * 2
+
+        // Always >= 26px so the classic DOOM status bar never drops below DoomStatusBar's minimum height
         val newHudH = if (aspect >= 1.0) {
-            (newInternalH * 0.145).roundToInt().coerceIn(22, 34)
+            (newInternalH * 0.165).roundToInt().coerceIn(26, 36)
         } else {
-            (newInternalW * 0.165).roundToInt().coerceIn(24, 34)
+            (newInternalW * 0.16).roundToInt().coerceIn(26, 34)
         }
 
         if (newInternalW == internalW && newInternalH == internalH && newHudH == hudH) return
@@ -309,7 +337,7 @@ class DoomEngineSimulator(
         internalW = newInternalW
         internalH = newInternalH
         hudH = newHudH
-        viewH = (internalH - hudH).coerceAtLeast(88)
+        viewH = (internalH - hudH).coerceAtLeast(80)
         outputW = internalW
         outputH = internalH
         focalPx = computeFocalPx(internalW, viewH)
@@ -3339,8 +3367,15 @@ class DoomEngineSimulator(
             WeaponType.CHAINGUN -> 0.39
             WeaponType.PLASMA -> 0.41
         }
-        val weaponH = (viewH * heightRatio).toInt().coerceIn(50, 118)
-        val weaponW = (weaponH * (weaponBmp.w.toFloat() / weaponBmp.h.toFloat())).toInt().coerceIn(48, (internalW * 0.65).toInt())
+        val bmpAspect = weaponBmp.w.toFloat() / weaponBmp.h.coerceAtLeast(1).toFloat()
+        val maxWeaponH = (viewH * heightRatio).toInt().coerceIn(44, 132)
+        val maxWeaponW = (internalW * 0.62).toInt().coerceAtLeast(48)
+        var weaponH = maxWeaponH
+        var weaponW = (weaponH * bmpAspect).roundToInt()
+        if (weaponW > maxWeaponW) {
+            weaponW = maxWeaponW
+            weaponH = (weaponW / bmpAspect).roundToInt().coerceAtLeast(32)
+        }
         val leftX = internalW / 2 - weaponW / 2 + bobX
         val topY = viewH - weaponH + bobY
         val pDyn = weaponDynScratch

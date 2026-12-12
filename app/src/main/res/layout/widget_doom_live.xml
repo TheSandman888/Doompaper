@@ -7,11 +7,13 @@
     android:clipToOutline="true"
     android:padding="2dp">
 
-    <!-- Full-bleed live DOOM AI gameplay viewport -->
+    <!-- Live DOOM AI gameplay viewport cleanly framed between top header and bottom telemetry bar -->
     <ImageView
         android:id="@+id/widget_viewport_image"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:layout_below="@id/widget_top_bar"
+        android:layout_above="@id/widget_bottom_bar"
         android:background="#FF080606"
         android:contentDescription="@string/widget_live_viewport_desc"
         android:scaleType="centerCrop"
